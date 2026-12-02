@@ -1,0 +1,45 @@
+"""Entry point.
+
+    OnlineVideoManager.exe                      main window
+    OnlineVideoManager.exe --multiplay FOLDER   video wall only
+    --smoke-test                                start, check, quit (used by the build)
+"""
+
+import argparse
+import os
+import sys
+
+
+def main(argv=None):
+    # a windowed exe has no console: give print() somewhere harmless to go
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w")
+    p = argparse.ArgumentParser(prog="OnlineVideoManager", add_help=True)
+    p.add_argument("--multiplay", metavar="FOLDER", nargs="?", const="",
+                   help="open the Multiplay video wall on FOLDER")
+    p.add_argument("--smoke-test", action="store_true",
+                   help="start up, check everything loaded, then exit")
+    p.add_argument("--version", action="store_true")
+    args, _unknown = p.parse_known_args(argv)
+
+    if args.version:
+        from . import __version__
+        print(__version__)
+        return 0
+
+    if args.multiplay is not None:
+        from .player.window import run_player
+        return run_player(args.multiplay or None, smoke=args.smoke_test)
+
+    from .app import MainWindow
+    app = MainWindow(smoke=args.smoke_test)
+    app.mainloop()
+    if args.smoke_test:
+        return 0 if getattr(app, "smoke_ok", False) else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
