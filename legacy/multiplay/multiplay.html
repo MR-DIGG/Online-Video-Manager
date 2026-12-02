@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Multiplay</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font: 13px/1.4 system-ui, sans-serif; color: #ddd; }
+  #stage { position: fixed; inset: 0; }
+  .tile { position: absolute; background: #000; box-shadow: 0 0 24px rgba(0,0,0,.8); overflow: hidden; opacity: 0; transition: opacity .4s; }
+  .tile.on { opacity: 1; }
+  .tile video { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+  #panel { position: fixed; top: 12px; left: 12px; z-index: 99999; background: rgba(20,20,20,.92); border: 1px solid #333; border-radius: 8px; padding: 12px 14px; width: 260px; backdrop-filter: blur(6px); }
+  #panel.hidden { display: none; }
+  #panel h1 { font-size: 14px; margin: 0 0 8px; font-weight: 600; letter-spacing: .04em; }
+  #panel label { display: block; margin: 8px 0 2px; color: #aaa; }
+  #panel label span { float: right; color: #eee; }
+  #panel input[type=range] { width: 100%; }
+  #panel select, #panel button { width: 100%; margin-top: 6px; padding: 6px; background: #2a2a2a; color: #eee; border: 1px solid #444; border-radius: 5px; cursor: pointer; }
+  #panel button:hover { background: #3a3a3a; }
+  #status { margin-top: 8px; color: #888; font-size: 12px; }
+  #panel { max-height: calc(100vh - 24px); overflow-y: auto; box-sizing: border-box; }
+  #folders { margin-top: 10px; border-top: 1px solid #333; padding-top: 4px; }
+  #folders summary { cursor: pointer; color: #ccc; padding: 6px 0; user-select: none; }
+  #panel label.chk { display: flex; align-items: center; gap: 6px; color: #aaa; margin: 4px 0 8px; }
+  .frow { margin: 10px 0; }
+  .frow .fname { color: #ddd; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .frow .fstat { color: #888; font-size: 11px; }
+  .frow.off .fname { color: #666; text-decoration: line-through; }
+  #pauseBadge { position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%); z-index: 99998; background: rgba(0,0,0,.65); color: #fff; font-size: 26px; letter-spacing: .1em; padding: 10px 24px; border-radius: 10px; pointer-events: none; opacity: 0; transition: opacity .2s; }
+  #pauseBadge.on { opacity: 1; }
+  #hint { position: fixed; bottom: 10px; right: 12px; z-index: 99999; color: #666; font-size: 11px; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+
+<div id="panel">
+  <h1>MULTIPLAY</h1>
+  <button id="pick">Choose video folder…</button>
+  <input id="folder" type="file" webkitdirectory multiple hidden>
+
+  <label>Mode</label>
+  <select id="mode">
+    <option value="collage">Collage — short clips, overlapping</option>
+    <option value="columns">Columns — full videos, side by side</option>
+  </select>
+
+  <div id="colOpts" hidden>
+    <label>Columns <span id="colsV">3</span></label>
+    <input id="cols" type="range" min="1" max="8" step="1" value="3">
+    <label>Fit</label>
+    <select id="fit">
+      <option value="cover">Fill column (crop)</option>
+      <option value="contain">Show whole frame (letterbox)</option>
+    </select>
+  </div>
+
+  <div id="collageOpts">
+  <label>Clip length <span id="durV">5 s</span></label>
+  <input id="dur" type="range" min="1" max="30" step="0.5" value="5">
+
+  <label>Screen coverage <span id="covV">60%</span></label>
+  <input id="cov" type="range" min="5" max="150" step="5" value="60">
+
+  <label>Tile size <span id="sizeV">30%</span></label>
+  <input id="size" type="range" min="8" max="80" step="1" value="30">
+
+  <label>Size by</label>
+  <select id="sizeBy">
+    <option value="area">Equal area (normalized)</option>
+    <option value="width">Equal width</option>
+    <option value="native">Native resolution</option>
+  </select>
+
+  <label>Size variation <span id="varV">50%</span></label>
+  <input id="var" type="range" min="0" max="100" step="5" value="50">
+  </div>
+
+  <label>Audio</label>
+  <select id="audio">
+    <option value="none">Muted</option>
+    <option value="newest">Newest tile only</option>
+    <option value="all">All tiles (chaos)</option>
+  </select>
+
+  <label>Volume <span id="volV">80%</span></label>
+  <input id="vol" type="range" min="0" max="100" step="1" value="80">
+
+  <details id="folders" hidden>
+    <summary>Subfolders (<b id="fcount">0</b>)</summary>
+    <label class="chk"><input type="checkbox" id="perFolder"> Weight folders equally (ignore file counts)</label>
+    <div id="flist"></div>
+    <button id="fReset">Reset weights</button>
+  </details>
+
+  <div id="fstatus" style="color:#888;font-size:12px;margin-top:8px"></div>
+  <button id="reshuffle">Reshuffle now</button>
+  <button id="fs">Fullscreen</button>
+  <div id="status">No folder loaded.</div>
+</div>
+<div id="pauseBadge">❚❚ PAUSED</div>
+<div id="hint">H = hide/show panel · F = fullscreen · Space = pause/resume</div>
+
+<script>
+// ---------- state ----------
+const stage = document.getElementById('stage');
+const $ = id => document.getElementById(id);
+const VIDEO_EXT = /\.(mp4|m4v|webm|mov|mkv|ogv|ogg|avi|wmv|mpg|mpeg|ts|m2ts)$/i;
+
+let files = [];          // File objects
+let tiles = [];          // { el, video, timer, url }
+let paused = false;
+let newest = null;
+let groups = [];         // { name, files, weight, row } — one per subfolder
+let staggers = [];       // pending initial spawns from rebuild()
+const durations = new Map();   // File -> length in seconds (filled by probeDurations + playback)
+let probeGen = 0;
+
+// ---------- pausable timers ----------
+// Every clip swap goes through these so that pausing freezes the whole
+// collage (not just the frames) and resuming picks up where it left off.
+const timers = new Set();
+function pTimer(fn, ms) {
+  const o = { left: ms, id: 0, at: 0 };
+  o.fire = () => { timers.delete(o); fn(); };
+  timers.add(o);
+  if (!paused) arm(o);
+  return o;
+}
+function arm(o) { o.at = performance.now(); o.id = setTimeout(o.fire, o.left); }
+function cancel(o) { if (o) { clearTimeout(o.id); timers.delete(o); } }
+
+const settings = {
+  get dur()  { return +$('dur').value; },
+  get cov()  { return +$('cov').value / 100; },
+  get size() { return +$('size').value / 100; },
+  get vari() { return +$('var').value / 100; },
+  get audio(){ return $('audio').value; },
+  get vol()  { return +$('vol').value / 100; },
+  get sizeBy(){ return $('sizeBy').value; },
+  get mode() { return $('mode').value; },
+  get cols() { return +$('cols').value; },
+  get fit()  { return $('fit').value; },
+};
+
+// ---------- UI wiring ----------
+$('pick').onclick = () => $('folder').click();
+$('folder').onchange = e => {
+  files = [...e.target.files].filter(f => VIDEO_EXT.test(f.name));
+  buildGroups();
+  probeDurations();
+  $('status').textContent = files.length ? `${files.length} videos loaded.` : 'No video files found in that folder.';
+  if (files.length) rebuild();
+};
+$('dur').oninput  = () => { $('durV').textContent = settings.dur + ' s'; updateShares(); };
+$('cov').oninput  = () => { $('covV').textContent = $('cov').value + '%'; scheduleRebuild(); };
+$('size').oninput = () => { $('sizeV').textContent = $('size').value + '%'; scheduleRebuild(); };
+$('var').oninput  = () => { $('varV').textContent = $('var').value + '%'; scheduleRebuild(); };
+$('sizeBy').onchange = scheduleRebuild;
+$('mode').onchange = () => {
+  const cols = settings.mode === 'columns';
+  $('colOpts').hidden = !cols;
+  $('collageOpts').hidden = cols;
+  updateShares();
+  if (files.length) rebuild();
+};
+$('cols').oninput = () => { $('colsV').textContent = $('cols').value; scheduleRebuild(); };
+$('fit').onchange = () => tiles.forEach(t => t.video.style.objectFit = settings.fit);
+$('audio').onchange = applyAudio;
+$('vol').oninput = () => { $('volV').textContent = $('vol').value + '%'; applyAudio(); };
+$('reshuffle').onclick = rebuild;
+$('fs').onclick = toggleFullscreen;
+
+// Capture phase so shortcuts work even while a slider/dropdown/button has focus.
+document.addEventListener('keydown', e => {
+  const el = e.target, tag = el.tagName;
+  if (tag === 'INPUT' && !['range', 'checkbox', 'file'].includes(el.type)) return;  // real text fields keep their keys
+  if (e.code === 'Space' || e.key === ' ') {
+    e.preventDefault(); e.stopPropagation();
+    if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'INPUT') el.blur();          // don't click/open/toggle it
+    if (!e.repeat) togglePause();
+    return;
+  }
+  if (tag === 'SELECT') return;                                                     // letters jump options there
+  if (e.key === 'h' || e.key === 'H') $('panel').classList.toggle('hidden');
+  if (e.key === 'f' || e.key === 'F') toggleFullscreen();
+}, true);
+document.addEventListener('keyup', e => { if (e.code === 'Space') e.preventDefault(); }, true);
+window.addEventListener('resize', scheduleRebuild);
+
+function toggleFullscreen() {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+  else document.exitFullscreen();
+}
+function togglePause() {
+  paused = !paused;
+  $('pauseBadge').classList.toggle('on', paused);
+  const now = performance.now();
+  for (const o of timers) {
+    if (paused) { clearTimeout(o.id); o.left = Math.max(0, o.left - (now - o.at)); }
+    else arm(o);
+  }
+  tiles.forEach(t => paused ? t.video.pause() : t.video.play().catch(()=>{}));
+}
+
+// ---------- subfolders & weights ----------
+function folderOf(f) {
+  const parts = (f.webkitRelativePath || f.name).split('/');
+  parts.pop();    // file name
+  parts.shift();  // the folder you picked
+  return parts.length ? parts.join('/') : '(top level)';
+}
+function buildGroups() {
+  const old = new Map(groups.map(g => [g.name, g.weight]));   // keep weights when re-picking the same folder
+  const map = new Map();
+  for (const f of files) {
+    const k = folderOf(f);
+    if (!map.has(k)) map.set(k, []);
+    map.get(k).push(f);
+  }
+  groups = [...map].sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }))
+                   .map(([name, fs]) => ({ name, files: fs, weight: old.get(name) ?? 1 }));
+  renderFolders();
+}
+function renderFolders() {
+  $('folders').hidden = groups.length < 2;
+  $('fcount').textContent = groups.length;
+  const list = $('flist');
+  list.innerHTML = '';
+  for (const g of groups) {
+    const row = document.createElement('div');
+    row.className = 'frow';
+    row.innerHTML = '<div class="fname"></div><div class="fstat"></div><input type="range" min="0" max="10" step="0.5">';
+    const name = row.querySelector('.fname');
+    name.textContent = name.title = g.name;
+    const r = row.querySelector('input');
+    r.value = g.weight;
+    r.oninput = () => { g.weight = +r.value; updateShares(); };
+    g.row = row;
+    list.appendChild(row);
+  }
+  updateShares();
+}
+// Default: weight multiplies each file's chance, so all-1 = every video equally likely.
+// "Weight folders equally": weight is the folder's share, regardless of how many files it holds.
+// Collage clips must run at least one full "Clip length". Files whose length
+// isn't known yet are allowed; they're checked when they load.
+function longEnough(f) {
+  if (settings.mode !== 'collage') return true;
+  const d = durations.get(f);
+  return d === undefined || d >= settings.dur;
+}
+function eligible(g) { return g.files.filter(longEnough); }
+function groupMass(g, el) {
+  const n = (el || eligible(g)).length;
+  return n ? g.weight * ($('perFolder').checked ? 1 : n) : 0;
+}
+function updateShares() {
+  if (!groups.length) return;
+  const els = groups.map(eligible);
+  const total = groups.reduce((s, g, i) => s + groupMass(g, els[i]), 0);
+  let short = 0;
+  groups.forEach((g, i) => {
+    const share = total ? groupMass(g, els[i]) / total * 100 : 0;
+    const n = g.files.length, skip = n - els[i].length;
+    short += skip;
+    if (!g.row) return;
+    g.row.querySelector('.fstat').textContent =
+      `${n} file${n === 1 ? '' : 's'}${skip ? ` (${skip} too short)` : ''} · weight ${g.weight} · ${share.toFixed(share > 0 && share < 10 ? 1 : 0)}% of picks`;
+    g.row.classList.toggle('off', g.weight === 0 || !els[i].length);
+  });
+  const known = files.filter(f => durations.has(f)).length;
+  const scan = known < files.length ? ` · checking lengths ${known}/${files.length}` : '';
+  const skipTxt = !short || settings.mode !== 'collage' ? ''
+    : short === files.length ? ` · every clip is shorter than ${settings.dur} s — playing them anyway`
+    : ` · ${short} shorter than ${settings.dur} s skipped`;
+  $('fstatus').textContent = (skipTxt + scan).replace(/^ · /, '');
+}
+let shareTimer;
+function updateSharesSoon() { clearTimeout(shareTimer); shareTimer = setTimeout(updateShares, 250); }
+
+// Returns a file honouring folder weights and the minimum-length rule.
+// If nothing qualifies (every clip is too short), falls back to ignoring the rule.
+function pickFile() {
+  const rand = a => a[Math.floor(Math.random() * a.length)];
+  const els = groups.map(eligible);
+  const total = groups.reduce((s, g, i) => s + groupMass(g, els[i]), 0);
+  if (!total) {
+    const pool = files.filter(longEnough);
+    return { file: rand(pool.length ? pool : files), strict: false };
+  }
+  let r = Math.random() * total, i = 0;
+  for (; i < groups.length; i++) { r -= groupMass(groups[i], els[i]); if (r < 0) break; }
+  if (i >= groups.length || !els[i].length) i = els.findLastIndex((e, k) => groupMass(groups[k], e) > 0);
+  return { file: rand(els[i]), strict: true };
+}
+
+// Read every file's length in the background (metadata only — cheap), so short
+// clips get filtered out before they're ever picked rather than flashing on screen.
+async function probeDurations() {
+  const gen = ++probeGen;
+  const queue = files.filter(f => !durations.has(f));
+  const worker = async () => {
+    const v = document.createElement('video');
+    v.preload = 'metadata'; v.muted = true;
+    while (queue.length && gen === probeGen) {
+      const f = queue.shift(), url = URL.createObjectURL(f);
+      const d = await new Promise(res => {
+        const done = x => { v.onloadedmetadata = v.onerror = null; clearTimeout(to); res(x); };
+        const to = setTimeout(() => done(undefined), 8000);
+        v.onloadedmetadata = () => done(isFinite(v.duration) ? v.duration : undefined);
+        v.onerror = () => done(undefined);
+        v.src = url;
+      });
+      URL.revokeObjectURL(url);
+      if (d !== undefined) durations.set(f, d);
+      updateSharesSoon();
+    }
+    v.removeAttribute('src'); v.load();
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  if (gen === probeGen) updateShares();
+}
+$('perFolder').onchange = updateShares;
+$('fReset').onclick = () => { groups.forEach(g => g.weight = 1); $('perFolder').checked = false; renderFolders(); };
+
+let rebuildTimer;
+function scheduleRebuild() {
+  clearTimeout(rebuildTimer);
+  rebuildTimer = setTimeout(() => files.length && rebuild(), 400);
+}
+
+// ---------- layout ----------
+function tileCount() {
+  // How many tiles are needed so the sum of tile areas ≈ coverage × screen area.
+  const avgW = settings.size * innerWidth;
+  const avgArea = avgW * avgW * 9 / 16;
+  const n = Math.round(settings.cov * innerWidth * innerHeight / avgArea);
+  return Math.max(1, Math.min(n, 40)); // hard cap: 40 simultaneous decodes
+}
+
+// Reference tile: a 16:9 tile at the "Tile size" width. All modes are scaled
+// so that a 1080p 16:9 clip lands at exactly this size.
+function refArea() {
+  const w = settings.size * innerWidth;
+  return w * w * 9 / 16;
+}
+
+function randomBox(aspect, vw, vh) {
+  const v = settings.vari;
+  const scale = 1 + (Math.random() * 2 - 1) * v;          // 1 ± variation
+  let w, h;
+  switch (settings.sizeBy) {
+    case 'width':   // old behaviour: fixed width, height follows aspect
+      w = settings.size * innerWidth * scale;
+      h = w / aspect;
+      break;
+    case 'native':  // display area proportional to source pixel count (1080p = reference)
+      { const px = (vw && vh) ? vw * vh : 1920 * 1080;
+        const area = refArea() * (px / (1920 * 1080)) * scale * scale;
+        w = Math.sqrt(area * aspect); h = w / aspect; }
+      break;
+    default:        // 'area': every clip covers the same screen area, whatever its aspect/resolution
+      { const area = refArea() * scale * scale;
+        w = Math.sqrt(area * aspect); h = w / aspect; }
+  }
+  // Keep tiles readable and never let one blow past the screen.
+  const maxW = innerWidth * 1.2, maxH = innerHeight * 1.2;
+  const fit = Math.min(1, maxW / w, maxH / h);
+  w = Math.max(60, w * fit); h = Math.max(60 / aspect, h * fit);
+  // Allow tiles to hang partly off-screen for a more organic look.
+  const x = Math.random() * (innerWidth  - w * 0.6) - w * 0.2;
+  const y = Math.random() * (innerHeight - h * 0.6) - h * 0.2;
+  return { x, y, w, h };
+}
+
+function rebuild() {
+  staggers.forEach(cancel);
+  staggers = [];
+  tiles.forEach(destroyTile);
+  tiles = [];
+  if (settings.mode === 'columns') {
+    const n = settings.cols, w = innerWidth / n;
+    for (let i = 0; i < n; i++) {
+      spawnTile(null, { x: i * w, y: 0, w, h: innerHeight, zIndex: 1 });
+    }
+    $('status').textContent = `${files.length} videos · ${n} columns, playing full length.`;
+    return;
+  }
+  const n = tileCount();
+  for (let i = 0; i < n; i++) {
+    // Stagger the first swap so tiles don't all change in lockstep.
+    staggers.push(pTimer(() => spawnTile(), (i / n) * settings.dur * 1000 * Math.random()));
+  }
+  $('status').textContent = `${files.length} videos · ${n} tiles on screen.`;
+}
+
+// ---------- tiles ----------
+// fixedBox: when given, the tile is pinned to that box and plays the whole file
+// from the start (columns mode); otherwise it's a random short clip (collage mode).
+function spawnTile(reuse, fixedBox) {
+  const t = reuse || { el: document.createElement('div'), video: document.createElement('video') };
+  if (!reuse) {
+    t.el.className = 'tile';
+    t.el.appendChild(t.video);
+    t.video.playsInline = true;
+    t.video.muted = true;
+    t.video.preload = 'metadata';
+    // In full-length mode the next video starts when this one ends.
+    t.video.addEventListener('ended', () => { if (t.fixedBox) spawnTile(t); });
+    stage.appendChild(t.el);
+    tiles.push(t);
+  }
+  if (fixedBox) t.fixedBox = fixedBox;
+  cancel(t.timer);
+  t.el.classList.remove('on');
+
+  let { file, strict } = pickFile();
+  if (t.fixedBox && files.length > tiles.length) {
+    // Avoid showing the same film in two columns at once.
+    const playing = new Set(tiles.filter(o => o !== t).map(o => o.file));
+    for (let tries = 0; playing.has(file) && tries < 20; tries++)
+      ({ file, strict } = pickFile());
+  }
+  t.file = file;
+  if (t.url) URL.revokeObjectURL(t.url);
+  t.url = URL.createObjectURL(file);
+  const v = t.video;
+  v.src = t.url;
+
+  const off = () => { v.removeEventListener('loadedmetadata', onMeta); v.removeEventListener('error', onErr); };
+  const onMeta = () => {
+    off();
+    if (isFinite(v.duration)) { durations.set(file, v.duration); }
+    if (!t.fixedBox && strict && !longEnough(file)) {
+      // Turned out shorter than the clip length — swap for another before it shows.
+      updateSharesSoon();
+      t.timer = pTimer(() => spawnTile(t), 0);
+      return;
+    }
+    const aspect = (v.videoWidth && v.videoHeight) ? v.videoWidth / v.videoHeight : 16 / 9;
+    if (t.fixedBox) {
+      const b = t.fixedBox;
+      Object.assign(t.el.style, { left: b.x + 'px', top: b.y + 'px', width: b.w + 'px', height: b.h + 'px', zIndex: b.zIndex });
+      v.style.objectFit = settings.fit;
+      v.currentTime = 0;                     // whole video, from the top
+    } else {
+      const b = randomBox(aspect, v.videoWidth, v.videoHeight);
+      Object.assign(t.el.style, {
+        left: b.x + 'px', top: b.y + 'px', width: b.w + 'px', height: b.h + 'px',
+        zIndex: 1000 + Math.floor(Math.random() * 1000),
+      });
+      v.style.objectFit = 'cover';
+      // Jump to a random moment that leaves room for a full clip.
+      const d = isFinite(v.duration) ? v.duration : 0;
+      const maxStart = Math.max(0, d - settings.dur);
+      v.currentTime = Math.random() * maxStart;
+      t.timer = pTimer(() => spawnTile(t), settings.dur * 1000);
+    }
+    newest = t;
+    applyAudio();
+    if (!paused) v.play().catch(() => {});
+    t.el.classList.add('on');
+  };
+  const onErr = () => {
+    off();
+    console.warn('Cannot play', file.name, '— skipping');
+    t.timer = pTimer(() => spawnTile(t), 200);   // try a different file
+  };
+  v.addEventListener('loadedmetadata', onMeta);
+  v.addEventListener('error', onErr);
+}
+
+function destroyTile(t) {
+  cancel(t.timer);
+  t.video.pause();
+  t.video.removeAttribute('src');
+  t.video.load();
+  if (t.url) URL.revokeObjectURL(t.url);
+  t.el.remove();
+}
+
+function applyAudio() {
+  const mode = settings.audio;
+  tiles.forEach(t => {
+    t.video.muted = mode === 'none' || (mode === 'newest' && t !== newest);
+    t.video.volume = settings.vol;
+  });
+}
+</script>
+</body>
+</html>

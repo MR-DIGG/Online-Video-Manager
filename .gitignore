@@ -1,0 +1,17 @@
+# personal files - never upload
+*.json
+!**/package.json
+*.log
+*.lnk
+*.bak
+*.backup.*
+*.tmp
+*.ini
+settings*
+# build output
+build/
+dist/
+__pycache__/
+*.pyc
+*.spec.bak
+.venv/
