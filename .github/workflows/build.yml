@@ -68,6 +68,7 @@ jobs:
         with:
           name: OnlineVideoManager
           path: dist/OnlineVideoManager.exe
+          retention-days: 3
 
       - name: Publish as the "latest" release
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
