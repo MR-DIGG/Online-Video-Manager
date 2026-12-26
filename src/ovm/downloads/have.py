@@ -5,12 +5,15 @@ answer. The cheapest clue comes first:
 
 1. the site's id at the end of a file name, or the same title and length
 2. no file of about that length: new
-3. files of that length: ask the site for that video's exact length and file
+3. renamed files whose lengths follow the playlist's order, video after video:
+   the lengths of ten songs in a row are as telling as a fingerprint
+4. files of that length: ask the site for that video's exact length and file
    sizes, and compare
 
 Each file can only stand for one video.
 """
 
+import itertools
 import os
 import re
 import unicodedata
@@ -25,7 +28,8 @@ NEW, HAVE, PROBABLY = "new", "have", "probably"
 ROUNDED = 1.25      # seconds: sites round lengths up, down or to the nearest
 EXACT = 0.2         # seconds: when the site gives an exact length
 EXTRAS = 300_000    # bytes that subtitles or a small cover picture can add
-ASK_LIMIT = 100     # videos without a listed length that are worth asking about
+ASK_LIMIT = 40      # videos worth asking the site about before anything starts
+STEP = 5            # videos or files that may be missing between two in a row
 TAG = re.compile(r"\[([^\[\]]+)\](?: \([^()]*\))*$")
 PART = re.compile(r"\((?:\d+h)?\d+m\d\ds-(?:(?:\d+h)?\d+m\d\ds|end)\)")
 FRAGMENT = re.compile(r"\.f\d+[\w-]*$|\.temp$")
@@ -178,14 +182,126 @@ def compare(info, file, kind, converted=False, extra=EXTRAS):
     return (NEW if compared else PROBABLY), gap
 
 
+# ------------------------------------------------- the order gives it away
+
+# what yt-dlp puts in file names for characters that Windows doesn't allow
+SWAPS = str.maketrans({":": "\uff1a", "?": "\uff1f", '"': "\uff02", "*": "\uff0a", "<": "\uff1c",
+                       ">": "\uff1e", "|": "\uff5c", "/": "\u29f8", "\\": "\u29f9"})
+
+
+def _natural(path):
+    """"clip 2" before "clip 10", as the renaming tool numbers them."""
+    return [(0, int(x), "") if x.isdigit() else (1, 0, x)
+            for x in re.split(r"(\d+)", os.path.normcase(path).lower()) if x]
+
+
+def runs(lengths, durations, jumbled=False, window=(-ROUNDED, ROUNDED)):
+    """Stretches where two lists go up together: [(position in lengths,
+    position in durations)]. Only stretches too long to be chance count.
+    With jumbled, files may be a few places out of order, as they are when
+    several downloads ran at once."""
+    steps = [(a, b) for a in range(1, STEP + 1)
+             for b in range(-STEP if jumbled else 1, STEP + 1) if b]
+    n, m = len(lengths), len(durations)
+    order = sorted(range(m), key=durations.__getitem__)
+    ranked = [durations[i] for i in order]
+    pairs = []
+    for i, d in enumerate(lengths):
+        k = bisect_left(ranked, d + window[0])
+        while k < m and ranked[k] <= d + window[1]:
+            pairs.append((i, order[k]))
+            k += 1
+    if not pairs:
+        return []
+    # how often would a stretch of this many come up by itself?
+    luck = len(pairs) / (n * m) * len(steps)
+    if luck >= 0.7:
+        return []           # nearly everything is equally long
+    need, chance = 2, len(pairs) * luck
+    while chance > 0.001:
+        need, chance = need + 1, chance * luck
+    pairs.sort()
+    size, before = {}, {}
+    for i, j in pairs:
+        best, prev = 0, None
+        for a, b in steps:
+            got = size.get((i - a, j - b), 0)
+            if got > best:
+                best, prev = got, (i - a, j - b)
+        size[i, j], before[i, j] = best + 1, prev
+    out, used_i, used_j = [], set(), set()
+    for end in sorted(size, key=size.get, reverse=True):
+        if size[end] < need:
+            break
+        chain, mine, at = [], set(), end
+        while at and at[0] not in used_i and at[1] not in used_j:
+            if at[1] not in mine:       # jumbled steps can come back to a file
+                chain.append(at)
+                mine.add(at[1])
+            at = before[at]
+        if len(chain) >= need:
+            out += chain
+            used_i.update(i for i, _ in chain)
+            used_j.update(j for _, j in chain)
+    return out
+
+
+def match_order(entries, wanted, files, free, window=(-ROUNDED, ROUNDED)):
+    """{entry: file} for renamed files that still follow the playlist's order,
+    going by when they were saved, or by a number in the name that was given
+    in playlist or title order. Returns that and the window of differences
+    between listed and real lengths."""
+    found, narrow = {}, window != (-ROUNDED, ROUNDED)
+
+    def title(n):
+        return (entries[n].get("title") or "").translate(SWAPS).lower()
+    def created(i):
+        try:
+            st = os.stat(files[i].path)
+        except OSError:
+            return 0
+        return getattr(st, "st_birthtime", st.st_ctime)     # Windows: created
+
+    created = {i: created(i) for i in free}.get
+    changed = lambda i: getattr(files[i], "mtime", 0)           # noqa: E731
+    number = lambda i: _natural(files[i].path)                  # noqa: E731
+    for jumbled in (False, True):
+        for list_key, file_key in itertools.product((None, title), (created, changed, number)):
+            for backwards in (False, True):
+                left = [n for n in wanted if n not in found]
+                taken = set(found.values())
+                rest = sorted((i for i in free if i not in taken), key=file_key)
+                if len(left) < 5 or len(rest) < 5:
+                    return found, window
+                if list_key:
+                    left.sort(key=list_key)
+                if backwards:
+                    left.reverse()
+                for a, b in runs([entries[n]["duration"] for n in left],
+                                 [files[i].duration for i in rest], jumbled, window):
+                    found[left[a]] = rest[b]
+                if not narrow and len(found) >= 50:
+                    # A site always rounds the same way. Knowing how leaves
+                    # far fewer files that fit by chance, so start over.
+                    off = sorted(files[i].duration - entries[n]["duration"]
+                                 for n, i in found.items())
+                    cut = len(off) // 50
+                    window = max(off[cut] - 0.08, -ROUNDED), min(off[-1 - cut] + 0.08, ROUNDED)
+                    return match_order(entries, wanted, files, free, window)
+    return found, window
+
+
 # --------------------------------------------------------- the decision
 
 def match(entries, files, kind=VIDEO, ask=None, converted=False, types=None,
-          extra=EXTRAS):
+          extra=EXTRAS, later=None):
     """[(state, path or None)] for entries [{id, title, duration, ...}].
 
-    `ask(entries)` gets full details from the site: {index: info}. It is slow,
-    so it is called at most once, with only the entries that need it."""
+    `ask(entries)` gets full details from the site: {index: info}. It is slow
+    and sites refuse after some hundreds, so it is called at most once and for
+    few entries. When there are more, they are NEW or PROBABLY, whichever is
+    likelier, and `later` gets their look-alike files, {index: [file]}, to
+    compare when their turn to download comes."""
     # what a broken file holds is unknown, so its ending has to do
     files = [f for f in files if f.problem != "unfinished"
              and (f.has_video == (kind == VIDEO) or f.problem == "broken")
@@ -235,26 +351,37 @@ def match(entries, files, kind=VIDEO, ask=None, converted=False, types=None,
             rest.append(n)
 
     # a file that still names another video's id isn't this one
-    order = sorted((files[i].duration, i) for i in free if files[i].duration is not None
-                   and not _is_id(name_id(files[i].path) or ""))
+    nameless = [i for i in free if files[i].duration is not None
+                and not _is_id(name_id(files[i].path) or "")]
+    timed = [n for n in rest if _number(entries[n].get("duration"))]
+    lined_up, window = match_order(entries, timed, files, nameless)
+    for n, i in lined_up.items():
+        take(n, i, HAVE)
+    rest = [n for n in rest if n not in lined_up]
+    # when most of the list lined up, what didn't is most likely new
+    likely = NEW if len(lined_up) * 2 >= len(timed) > 0 else PROBABLY
+    order = sorted((files[i].duration, i) for i in nameless if i in free)
     lengths = [d for d, _ in order]
 
-    def close(seconds, slack):
-        k = bisect_left(lengths, seconds - slack)
-        while k < len(order) and order[k][0] <= seconds + slack:
+    def close(seconds, low=-ROUNDED, high=ROUNDED):
+        k = bisect_left(lengths, seconds + low)
+        while k < len(order) and order[k][0] <= seconds + high:
             yield order[k][1]
             k += 1
 
-    unclear, blank = {}, 0
+    unclear = {}
     for n in rest:
         d = _number(entries[n].get("duration"))
-        found = list(close(d, ROUNDED)) if d else []
-        if not d and order and blank < ASK_LIMIT:   # YouTube's lists of Shorts, for one
-            blank += 1
-            unclear[n] = found
-        elif found:
+        found = list(close(d, *window)) if d else []
+        if found or not d and order:    # YouTube lists Shorts without lengths
             unclear[n] = found
     if not unclear:
+        return result
+
+    if later is not None and len(unclear) > ASK_LIMIT:
+        for n, found in unclear.items():
+            later[n] = [files[i] for i in (found or free)]
+            result[n] = (likely, None)
         return result
 
     infos = (ask([(n, entries[n]) for n in unclear]) if ask else None) or {}
@@ -264,7 +391,7 @@ def match(entries, files, kind=VIDEO, ask=None, converted=False, types=None,
         length = _number(entries[n].get("duration"))
         if not length:
             length = _number((info or {}).get("duration"))
-            found = list(close(length, ROUNDED)) if length else []
+            found = list(close(length)) if length else []
         for i in found:
             gap = abs(files[i].duration - length)
             state, gap = compare(info, files[i], kind, converted, extra) if info else (PROBABLY, gap)

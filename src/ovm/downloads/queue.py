@@ -2,18 +2,36 @@
 
 import itertools
 import os
+import shutil
 import threading
 import time
+from urllib.parse import urlparse
 
 from ..core import Cancelled, UserError
 from ..core.jobs import error_dict
 from . import have, tools
+from .failures import WAIT, Failure
 from .options import Options, safe_name
 from .sites import METHOD_NAMES, PLAIN, Control, clean_url, join_parts
 
 WAITING, RUNNING, PAUSED, DONE, FAILED = "waiting", "running", "paused", "done", "failed"
+LONGEST_WAIT = 3600     # seconds between tries when a site refuses
+TRIES = 8               # waits in a row before giving up on a site
+PACE = 12               # seconds between videos of a site that has refused before
+SPARE = 500_000_000     # bytes to leave free on the disk
 EMPTY_ENTRY = {"id": None, "site": None, "title": None, "duration": None, "uploader": None,
                "thumb": None, "live": False, "state": "new", "path": None}
+
+
+def host_of(item):
+    return urlparse(item.entry["url"]).hostname
+
+
+class Hold:
+    """A site that needs a rest: nothing is asked of it until `until`."""
+
+    def __init__(self):
+        self.until, self.tries, self.pace, self.why = 0, 0, 0, ""
 
 
 def summary(counts):
@@ -65,11 +83,16 @@ class Queue:
         self._running = False
         self._workers = 0
         self._closed = False
+        self._holds = {}            # host -> Hold
+        self._notice = None         # why the queue stopped or is waiting
+        self._later = {}            # video -> look-alike files, to compare on its turn
+        self._claimed = set()       # files that already stand for a video
 
     # -------------------------------------------------------------- telling
     def snapshot(self):
         with self._lock:
-            return {"items": [i.to_dict() for i in self._items], "running": self._running}
+            return {"items": [i.to_dict() for i in self._items], "running": self._running,
+                    "notice": self._notice}
 
     def _tell_queue(self):
         self.app.emit("downloads.queue", self.snapshot())
@@ -122,7 +145,9 @@ class Queue:
         with self._lock:
             if self._closed:
                 return
-            self._running = True
+            self._running, self._notice = True, None
+            for h in self._holds.values():      # the person wants to try now
+                h.until = 0
             self._staff()
             self._wake.notify_all()
         self._tell_queue()
@@ -246,18 +271,18 @@ class Queue:
                     if self._closed or number > self._limit:
                         self._workers -= 1
                         return
-                    item = next((i for i in self._items if i.state == WAITING), None) \
-                        if self._running else None
+                    item, pause = self._next() if self._running else (None, None)
                     if item:
                         break
-                    if self._running and not any(i.state == RUNNING for i in self._items):
+                    if self._running and pause is None \
+                            and not any(i.state == RUNNING for i in self._items):
                         self._running = False
                         ended = True
                     else:
                         ended = False
                     if ended:
                         self._tell_queue()
-                    self._wake.wait()
+                    self._wake.wait(pause)
                 item.state, item.intent, item.error = RUNNING, None, None
                 item.text, item.control = "Starting", Control()
                 item.parts = []
@@ -268,15 +293,74 @@ class Queue:
                 self._wake.notify_all()
             self._tell(item)
 
+    def _next(self):
+        """The next item whose site isn't resting, or how long to wait."""
+        now, soonest = time.time(), None
+        for i in self._items:
+            if i.state != WAITING:
+                continue
+            hold = self._holds.get(host_of(i))
+            if hold is None or hold.until <= now:
+                if hold and (hold.pace or hold.tries):
+                    # one at a time until the site answers again
+                    hold.until = now + (max(hold.pace, 5) if not hold.tries else 120)
+                self._notice = None
+                return i, None
+            soonest = hold.until if soonest is None else min(soonest, hold.until)
+        return None, None if soonest is None else max(0.05, soonest - now)
+
+    def _rest(self, item, exc):
+        """A failure that isn't about this video. True if it was put back to
+        wait, so that the rest of the queue doesn't fail one by one."""
+        code = getattr(exc, "code", None)
+        with self._lock:
+            if code == "no_space":
+                self._running = False
+                self._notice = "The disk is full. Make room, then start the queue again."
+                item.text = "Waiting for room on the disk"
+                others = [i for i in self._items if i.state == RUNNING and i is not item]
+            elif code in WAIT:
+                host = host_of(item)
+                if not any(i.state == WAITING and host_of(i) == host for i in self._items):
+                    return False
+                hold = self._holds.setdefault(host, Hold())
+                others = []
+                if hold.tries and hold.until > time.time() + 125:
+                    return True         # another download has just noticed the same
+                hold.tries += 1
+                if hold.tries > TRIES:
+                    self._running, hold.tries = False, 0
+                    self._notice = f"{exc.message} The queue was stopped after {TRIES} tries."
+                    return True
+                wait = min(LONGEST_WAIT, WAIT[code] * 2 ** (hold.tries - 1))
+                hold.until = time.time() + wait
+                if code != "network":
+                    hold.pace = PACE
+                at = time.strftime("%H:%M", time.localtime(hold.until))
+                self._notice = f"{exc.message} The queue tries again at {at}."
+                item.text = "Waiting for the site"
+            else:
+                return False
+        self._halt(others, WAITING)
+        return True
+
     def _run(self, item):
         try:
             self._download(item)
             state, error = DONE, None
+            hold = self._holds.get(host_of(item))
+            if hold and hold.tries:
+                hold.tries, hold.until = 0, 0
         except Cancelled:
             state, error = self._stopped(item)
         except Exception as exc:
             if item.intent:
                 state, error = self._stopped(item)
+            elif self._rest(item, exc):
+                with self._lock:
+                    item.state, item.speed, item.eta = WAITING, None, None
+                self._tell_queue()
+                return
             else:
                 state, error = FAILED, dict({"action": "retry"}, **error_dict(exc))
         with self._lock:
@@ -287,7 +371,8 @@ class Queue:
             elif state == FAILED:
                 item.text = error["message"]
             elif state == PAUSED:
-                item.text = "Paused"
+                if item.intent:
+                    item.text = "Paused"
             else:
                 item.text = ""
 
@@ -367,7 +452,7 @@ class Queue:
         again = 0
         if not o.is_part and e.get("id"):
             here = have.ids_in(folder, o.file_types).get(str(e["id"]))
-            if here and e["state"] == "new" and not o.format_id:
+            if here and (e["state"] == "new" or e.get("check")) and not o.format_id:
                 self._change(item, text="Already here", path=here)
                 return None
             while here and os.path.exists(here):    # wanted again: give it its own name
@@ -375,6 +460,9 @@ class Queue:
                 base, ext = os.path.splitext(here)
                 here = f"{base} ({again + 1}){ext}" if again == 1 else \
                     f"{base[:base.rfind(' (')]} ({again + 1}){ext}"
+        if e.get("check") and self._is_here(item):
+            return None
+        self._room(item, folder)
         if e.get("live"):
             self._change(item, text="Recording")
         path, method = self.sites.download(
@@ -383,6 +471,52 @@ class Queue:
         self._change(item, path=path, method=method, text="Done",
                      size=os.path.getsize(path) if os.path.isfile(path) else item.size)
         self.app.emit("folder.changed", folder)
+
+    def _is_here(self, item):
+        """The last check for a video that looks like some renamed files. It
+        costs nothing extra, since downloading needs the same details."""
+        e, o = item.entry, item.options
+        files = self._later.get(self._later_key(o, e))
+        if not files:
+            return False
+        self._change(item, text="Comparing with your files")
+        info = self.sites.look(e["url"], item.control, o.sign_in, o.format_args())["info"]
+        if not info:
+            return False
+        best = None
+        for f in files:
+            if f.path not in self._claimed:
+                state, gap = have.compare(info, f, o.kind, o.converts_sound, self._extras(o))
+                if state == have.HAVE and (best is None or gap < best[0]):
+                    best = gap, f
+        with self._lock:
+            if best is None or best[1].path in self._claimed:
+                return False
+            self._claimed.add(best[1].path)
+        self._change(item, text="Already here", path=best[1].path)
+        return True
+
+    @staticmethod
+    def _later_key(o, e):
+        return os.path.normcase(o.folder), o.kind, e.get("site"), str(e.get("id"))
+
+    @staticmethod
+    def _extras(o):
+        return 2_000_000 if o.embed_thumb else have.EXTRAS
+
+    def _room(self, item, folder):
+        """Stop before the disk is full, not halfway through a video."""
+        known = self.sites.info(item.entry["url"])
+        info = known[0] if known else {}
+        size = info.get("filesize") or info.get("filesize_approx") or 0
+        # picture and sound are joined into a second copy
+        need = size * (2 if len(info.get("requested_formats") or []) > 1 else 1) + SPARE
+        try:
+            free = shutil.disk_usage(folder).free
+        except OSError:
+            return
+        if free < need:
+            raise Failure("The disk is full.", "no_space", f"{free} bytes free, {need} needed")
 
     def _expand(self, item, found):
         """A plain link turned out to be a playlist: queue its new videos."""
@@ -413,12 +547,16 @@ class Queue:
         else:
             ask = lambda items: self.sites.details(                  # noqa: E731
                 items, control, o.sign_in, progress)
-        counts = {"new": 0, "have": 0, "probably": 0}
-        for e, (state, path) in zip(entries, have.match(entries, files, o.kind, ask,
-                                                        o.converts_sound, o.file_types,
-                                                        2_000_000 if o.embed_thumb else have.EXTRAS)):
-            e["state"], e["path"] = state, path
-            counts[state] += 1
+        counts, later = {"new": 0, "have": 0, "probably": 0}, {}
+        got = have.match(entries, files, o.kind, ask, o.converts_sound, o.file_types,
+                         self._extras(o), later)
+        with self._lock:
+            self._claimed.update(path for state, path in got if state == have.HAVE)
+            for n, (e, (state, path)) in enumerate(zip(entries, got)):
+                e["state"], e["path"], e["check"] = state, path, n in later
+                counts[state] += 1
+                if n in later:
+                    self._later[self._later_key(o, e)] = later[n]
         return counts
 
     def _need_tools(self, item):

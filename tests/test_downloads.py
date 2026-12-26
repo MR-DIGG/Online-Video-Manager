@@ -37,7 +37,7 @@ def details(seconds, sizes, sound=1_000_000, exact=True):
 
 def local(name, size, duration, h=1080, **kw):
     return SimpleNamespace(**dict({"path": "/v/" + name, "size": size, "duration": duration, "height": h,
-                                   "width": h * 16 // 9, "has_video": True, "problem": None}, **kw))
+                                   "width": h * 16 // 9, "has_video": True, "problem": None, "mtime": 0}, **kw))
 
 
 def test_the_id_or_the_title_settles_it_without_asking():
@@ -77,6 +77,34 @@ def test_a_list_without_lengths_like_youtube_shorts():
     assert match(e, [local("001.mp4", 10_010_000, 45)], ask=ask)[0][0] == NEW
     # every file still has its own id, so there is nothing to ask
     assert match(e, [local("T [dQw4w9WgXcQ].mp4", 10_010_000, 31.4)], ask=None)[0][0] == NEW
+
+
+def test_renamed_files_that_follow_the_playlist_need_no_questions():
+    rnd = random.Random(7)
+    seconds = [rnd.uniform(30, 900) for _ in range(900)]
+    entries = [entry(str(i), f"t{i}", int(s)) for i, s in enumerate(seconds)]
+    here = [i for i in range(900) if i % 6]                 # 750 of the 900
+    order = here[300:] + here[:300]                         # got in two goes
+    files = []
+    for i in order:
+        files.append(local("x.mp4", 5, seconds[i]))
+        if rnd.random() < 0.3:                              # something else entirely
+            files.append(local("x.mp4", 5, rnd.uniform(30, 900)))
+    for k, f in enumerate(files):
+        f.path = f"/v/clip {k + 1}.mp4"
+    true = {i: next(f.path for f in files if f.duration == seconds[i]) for i in here}
+    later = {}
+    got = match(entries, files, ask=lambda items: pytest.fail("asked"), later=later)
+    assert sum(got[i] == (HAVE, true[i]) for i in here) >= 740
+    assert sum(got[i][0] == HAVE for i in range(0, 900, 6)) <= 3
+    # the rest look like the extra files: likely new, and compared on their turn
+    assert later and all(got[n] == (NEW, None) for n in later)
+    # no order at all: nothing is assumed
+    rnd.shuffle(files)
+    for k, f in enumerate(files):
+        f.path = f"/v/clip {k + 1}.mp4"
+    got = match(entries, files, ask=lambda items: pytest.fail("asked"), later=later)
+    assert sum(s == HAVE for s, _ in got) == 0 and sum(s == PROBABLY for s, _ in got) > 700
 
 
 def test_each_file_stands_for_one_video():
@@ -143,6 +171,7 @@ def test_links():
     ("WARNING: nsig extraction failed\nERROR: [youtube] a: Video unavailable", "removed", None),
     ("ERROR: [youtube] a: Requested format is not available", "tools", "update_tools"),
     ("ERROR: unable to download video data: HTTP Error 403: Forbidden", "blocked", "open_page"),
+    ("ERROR: [youtube] a: Video unavailable. This content isn't available, try again later.", "too_many", "retry"),
     ("ERROR: Unsupported URL: http://x", "unsupported", "open_page"),
     ("ERROR: [youtube] a: Premieres in 3 hours", "not_yet", "retry"),
     ("ERROR: Unable to download webpage: <urlopen error timed out>", "network", "retry"),

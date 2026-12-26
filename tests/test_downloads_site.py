@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 if not all(map(shutil.which, ("yt-dlp", "gallery-dl", "ffmpeg", "ffprobe"))):
     pytest.skip("needs yt-dlp, gallery-dl and ffmpeg", allow_module_level=True)
 
-from ovm.downloads import tools  # noqa: E402
+from ovm.downloads import queue, tools  # noqa: E402
 from ovm.downloads.sites import Sites  # noqa: E402
 from ovm.ui.shell import build_app  # noqa: E402
 from ovm.util import Settings  # noqa: E402
@@ -404,6 +404,34 @@ def test_a_site_that_refuses_is_not_asked_again_and_again(app, site):
     site.lists["mix"] = list(VIDEOS)
     found = look(app, site.url + "/list/mix")
     assert found["counts"]["probably"] == 4     # nothing is downloaded on a guess
+
+
+def test_a_site_that_wants_a_break_doesnt_fail_the_whole_queue(app, site, monkeypatch):
+    monkeypatch.setitem(queue.WAIT, "too_many", 2)
+    monkeypatch.setattr(queue, "PACE", 1)
+    site.errors = {v: "This content isn't available, try again later." for v in VIDEOS}
+    app.call("downloads.add", {"entries": [f"{site.url}/watch/{v}" for v in VIDEOS]})
+    app.call("downloads.start")
+    end = time.time() + 30
+    while not app.call("downloads.queue")["notice"] and time.time() < end:
+        time.sleep(0.05)
+    q = app.call("downloads.queue")
+    assert "wants a break" in q["notice"] and q["running"]
+    assert not any(i["state"] == "failed" for i in q["items"])
+    site.errors = {}
+    items = finish(app)
+    assert [i["state"] for i in items] == ["done"] * 4, items
+    assert app.call("downloads.queue")["notice"] is None
+
+
+def test_a_full_disk_stops_the_queue(app, site, monkeypatch):
+    monkeypatch.setattr(queue, "SPARE", 1 << 60)
+    app.call("downloads.add", {"entries": [f"{site.url}/watch/{v}" for v in VIDEOS]})
+    items = finish(app)
+    assert [i["state"] for i in items] == ["waiting"] * 4
+    assert "disk is full" in app.call("downloads.queue")["notice"] and names(app) == []
+    monkeypatch.setattr(queue, "SPARE", 0)
+    assert [i["state"] for i in finish(app)] == ["done"] * 4
 
 
 def test_a_video_caught_on_a_page(app, site):

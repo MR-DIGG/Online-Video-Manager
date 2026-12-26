@@ -16,6 +16,8 @@ REASONS = [
      "This hasn't started yet. Try again once it is on.", "retry"),
     ("robot_check", r"confirm you.{0,3}re not a (?:ro)?bot|captcha",
      "The site wants proof that you are a person. Wait a while, or allow your sign-in.", "sign_in"),
+    ("too_many", r"HTTP Error 429|Too Many Requests|rate.?limit|not available, try again later",
+     "The site wants a break after so many videos.", "retry"),
     ("age", r"confirm your age|age.?restrict|inappropriate for some users",
      "This video is age limited, so the site needs your sign-in.", "sign_in"),
     ("members", r"members.only|join this channel|subscriber|premium (?:user|member|account)|patron|purchase|requires payment",
@@ -35,7 +37,7 @@ REASONS = [
               r"|Only images are available|ffmpeg (?:is )?not (?:found|installed)|ffprobe and ffmpeg not found"
               r"|ffmpeg could not be found|unable to extract.*player",
      "The download tools need an update.", "update_tools"),
-    ("blocked", r"HTTP Error (?:403|429|503)|403 Forbidden|429 Too Many|Cloudflare|anti-bot|rate.?limit",
+    ("blocked", r"HTTP Error (?:403|503)|403 Forbidden|Cloudflare|anti-bot",
      "The site refused the download.", "open_page"),
     ("unsupported", r"Unsupported URL|No suitable extractor|no video formats found|No media found"
                     r"|Unable to extract|no video (?:could be )?found",
@@ -49,7 +51,9 @@ REASONS = [
 _COMPILED = [(c, re.compile(p, re.I), m, a) for c, p, m, a in REASONS]
 
 # Nothing the app may do can change these.
-FINAL = {"copy_protected", "no_space", "not_yet", "country", "removed"}
+FINAL = {"copy_protected", "no_space", "not_yet", "country", "removed", "too_many"}
+# These say something about the site or the connection, not about one video.
+WAIT = {"robot_check": 600, "too_many": 600, "network": 30}      # seconds, doubling
 NEEDS_SIGN_IN = {"robot_check", "age", "members", "private", "sign_in"}
 
 
