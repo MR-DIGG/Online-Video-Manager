@@ -22,6 +22,7 @@ class App:
         self._listeners = set()
         self._lock = threading.Lock()
         self._closers = []
+        self._busy = []
         self.jobs = JobManager(self.emit)
         self.server = Server(self)
         self.windows = None         # set by the interface when windows exist
@@ -50,6 +51,14 @@ class App:
     def on_close(self, fn):
         """Run fn() when the app quits, e.g. to stop a download."""
         self._closers.append(fn)
+
+    def on_busy(self, fn):
+        """fn() returns True while quitting would lose work, e.g. a running
+        download. The window asks before it closes. Jobs count by themselves."""
+        self._busy.append(fn)
+
+    def busy(self):
+        return any(fn() for fn in self._busy)
 
     # --------------------------------------------------------------- events
     def emit(self, kind, data):

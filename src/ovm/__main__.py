@@ -39,12 +39,8 @@ def main(argv=None):
         from .player.window import run_player
         return run_player(args.multiplay or None, smoke=args.smoke_test)
 
-    from .app import MainWindow
-    app = MainWindow(smoke=args.smoke_test)
-    app.mainloop()
-    if args.smoke_test:
-        return 0 if getattr(app, "smoke_ok", False) else 1
-    return 0
+    from .ui.shell import run
+    return run(smoke=args.smoke_test)
 
 
 if __name__ == "__main__":

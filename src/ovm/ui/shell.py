@@ -45,6 +45,13 @@ class Windows:
         if w:
             w.destroy()
 
+    def close_all(self):
+        for w in list(self._windows.values()):
+            try:
+                w.destroy()
+            except Exception:
+                pass
+
     def screens(self):
         import webview
         return [{"index": i, "width": s.width, "height": s.height}
@@ -133,6 +140,84 @@ def build_app(settings=None):
         part.register(app)
     register(app)
     return app
+
+
+def _browser_fallback(app):
+    """No web view on this PC: show the app in the web browser, and keep a
+    small window open that stops it."""
+    import tkinter as tk
+    import webbrowser
+    app.windows = None
+    webbrowser.open(app.server.url)
+    root = tk.Tk()
+    root.title(APP_NAME)
+    root.configure(bg=theme.BG, padx=18, pady=14)
+    tk.Label(root, text=f"{APP_NAME} is open in your web browser.\nClose this window to stop it.",
+             font=theme.FONT_MONO, bg=theme.BG, fg=theme.CREAM, justify="left").pack(anchor="w")
+    root.mainloop()
+    return 0
+
+
+def run(folder=None, page="ui/index.html", smoke=False):
+    """The real app. Returns the exit code."""
+    app = build_app()
+    if smoke:                       # a test run must not touch real settings
+        app.settings.save = lambda: None
+    if folder and os.path.isdir(folder):
+        app.settings.set("workdir", os.path.abspath(folder))
+    app.start()
+    try:
+        try:
+            import webview
+        except Exception:
+            return 3 if smoke else _browser_fallback(app)
+        app.windows = Windows(app)
+        width, height = _saved_size(app)
+        main = app.windows.get(app.windows.open(page, APP_NAME, width, height))
+        result = {"code": 0}
+
+        @app.api("shell.ready")
+        def ready():
+            """The page finished loading."""
+            if smoke:
+                print("page ready", flush=True)
+                result["code"] = 0
+                threading.Timer(0.5, main.destroy).start()
+
+        def closing():
+            if not smoke:
+                app.set_settings({"geometry": f"{main.width}x{main.height}"})
+            if any(j["state"] == "running" for j in app.jobs.list()) or app.busy():
+                return main.create_confirmation_dialog(
+                    APP_NAME, "Something is still running. Stop it and quit?")
+            return True
+
+        def closed():
+            app.windows.close_all()
+        main.events.closed += closed
+        if smoke:
+            result["code"] = 4
+            timer = threading.Timer(60, main.destroy)
+            timer.daemon = True
+            timer.start()
+        else:
+            main.events.closing += closing
+        try:
+            webview.start(icon=resource_path("assets", "icon.ico"))
+        except Exception as exc:
+            print(f"web view failed: {exc}", flush=True)
+            return 5 if smoke else _browser_fallback(app)
+        return result["code"]
+    finally:
+        app.close()
+
+
+def _saved_size(app):
+    try:
+        w, h = str(app.settings.get("geometry")).split("+")[0].split("x")
+        return max(640, min(7680, int(w))), max(400, min(4320, int(h)))
+    except ValueError:
+        return 1280, 800
 
 
 def serve(folder=None):

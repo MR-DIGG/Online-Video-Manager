@@ -1,0 +1,218 @@
+// Download screen: look up links, choose what to get, and run the queue.
+Screens.download = (() => {
+  const root = $('#download');
+  let items = [], running = false, presets = [], looked = null, look = null;
+
+  const box = h('textarea.grow', { placeholder: 'Paste one or more links, or type to search', rows: 1, spellcheck: false, 'aria-label': 'Links or search',
+    onkeydown: e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(false); } } });
+  const preset = h('select', { title: 'Quality', onchange: () => OVM.call('shell.set', { values: { preset: preset.value } }).catch(oops) });
+  const more = h('div.card', { hidden: true });
+  const found = h('div'), queue = h('div'), note = h('div.note');
+  const run = btn('▶ Run batch', guard(() => OVM.call('downloads.start')), 'go');
+  const stop = btn('Stop', guard(() => OVM.call('downloads.stop')), 'q');
+  const failedBtn = btn('Retry failed', guard(() => OVM.call('downloads.retry', { ids: items.filter(i => i.state === 'failed').map(i => i.id) })), 'q');
+
+  const f = {
+    start: h('input', { type: 'text', placeholder: 'start, like 1:30' }), end: h('input', { type: 'text', placeholder: 'end, like 2:45' }),
+    subs: h('input', { type: 'text', placeholder: 'like en, es' }),
+    rate: h('input', { type: 'text', placeholder: 'no limit' }),
+    chapters: h('input', { type: 'checkbox' }), sponsors: h('input', { type: 'checkbox' }), live: h('input', { type: 'checkbox' }),
+    thumb: h('input', { type: 'checkbox' }), own: h('input', { type: 'checkbox' }),
+    sign: h('select', {}, h('option', { value: '' }, 'Off'), h('option', { value: 'firefox' }, 'My Firefox sign-in'), h('option', { value: 'file' }, 'A sign-in file…')),
+  };
+  let cookies = null;
+  f.sign.onchange = guard(async () => {
+    if (f.sign.value !== 'file') { cookies = null; return; }
+    const p = await OVM.call('shell.pick_files', { types: ['Sign-in file (*.txt)'] }).catch(e => { f.sign.value = ''; throw e; });
+    if (p.length) cookies = p[0]; else f.sign.value = '';
+  });
+  const field = (t, ...els) => h('label', {}, h('span', {}, t), ...els);
+  const tick = (el, t) => h('label.c', {}, el, t);
+  more.append(h('div.opts', { style: 'margin:0' },
+    h('div', {}, h('div.dim', { style: 'margin-bottom:3px' }, 'Only part of the video'), h('div.row', {}, f.start, f.end)),
+    field('Subtitles', f.subs), field('Speed limit in MB per second', f.rate), field('Sign-in for private videos', f.sign),
+    tick(f.own, 'Folder for each channel or playlist'), tick(f.chapters, 'One file per chapter'), tick(f.sponsors, 'Skip sponsor parts (YouTube)'),
+    tick(f.live, 'Live streams from the beginning'), tick(f.thumb, 'Put the thumbnail in the file')));
+  const save = (el, key, get) => el.addEventListener('change', () => OVM.call('shell.set', { values: { [key]: get() } }).catch(oops));
+  save(f.own, 'own_folder', () => f.own.checked); save(f.thumb, 'embed_thumb', () => f.thumb.checked);
+  save(f.rate, 'limit_rate', () => rate());
+  const rate = () => { const n = parseFloat(f.rate.value); return n > 0 ? Math.round(n * 1048576) : null; };
+
+  function options() {
+    const start = seconds(f.start.value), end = seconds(f.end.value);
+    if (Number.isNaN(start) || Number.isNaN(end) || (start != null && end != null && end <= start))
+      throw new Error('Check the start and end times. They look like 1:30, and the end comes after the start.');
+    return { folder: State.workdir, preset: preset.value, format_id: null, start, end,
+      subtitles: f.subs.value.split(/[\s,]+/).filter(Boolean), split_chapters: f.chapters.checked, skip_sponsors: f.sponsors.checked,
+      live_from_start: f.live.checked, sign_in: f.sign.value === 'file' ? cookies : f.sign.value || null,
+      own_folder: f.own.checked, limit_rate: rate(), embed_thumb: f.thumb.checked };
+  }
+
+  const go = guard(async now => {
+    const text = box.value.trim();
+    if (!text) { box.focus(); return; }
+    const opts = options();
+    const links = text.match(/https?:\/\/\S+/g);
+    if (!links) return search(text);
+    box.value = '';
+    try {
+      if (links.length > 1) { for (const url of [...new Set(links)]) await one(url, opts, now, true); }
+      else await one(links[0], opts, now, false);
+    } catch (e) { if (!box.value) box.value = text; throw e; }
+  });
+
+  async function one(url, opts, now, many) {
+    const r = await lookup('Reading the link', cb => OVM.job('downloads.look', { url, folder: opts.folder }, cb));
+    if (!r) return;
+    const fresh = r.entries.filter(e => e.state === 'new');
+    const single = r.entries.length === 1;
+    if (!single && State.info.settings.show_list_first && !many) { show(r, opts, now, true); return; }
+    if (single && !fresh.length) { show(r, opts, now, true); return; }
+    if (fresh.length) await add(fresh, opts, now);
+    if (single) toast(now ? 'Downloading.' : 'Added to the queue.', 'ok', 2500);
+    else if (many) toast(`${r.title}: ${counts(r)}`, 'ok');
+    else show(r, opts, now, false);
+  }
+  const search = async query => {
+    const opts = options();
+    const r = await lookup('Searching', cb => OVM.job('downloads.search', { query, limit: 25, folder: opts.folder }, cb));
+    if (r) show(r, opts, false, true, true);
+  };
+  async function lookup(title, job) {
+    if (look) look.cancel();
+    found.replaceChildren(h('div.card', {}, h('div.row', {}, h('div.grow', {}, title + '…'), btn('Cancel', () => t.cancel(), 'q s')), h('div.bar.busy', {}, h('i'))));
+    const t = look = job(j => { const d = $('.grow', found); if (d && j.text) d.textContent = j.text; });
+    try { return await t.done; } catch (e) { if (e.code === 'cancelled') return null; throw e; }
+    finally { if (look === t) { look = null; found.replaceChildren(); } }
+  }
+  async function add(entries, opts, now) {
+    await OVM.call('downloads.add', { entries, options: opts });
+    if (now) await OVM.call('downloads.start');
+  }
+
+  const n = (r, s) => r.entries.filter(e => e.state === s).length;
+  const counts = r => [`${n(r, 'new')} new`, `${n(r, 'have')} already here`, n(r, 'probably') && `${n(r, 'probably')} probably here`].filter(Boolean).join(' · ');
+
+  // The card for a playlist, a channel or search results. choose: nothing has
+  // been queued yet, so the ticks decide.
+  function show(r, opts, now, choose, isSearch) {
+    looked = r;
+    const picked = new Set(choose && !isSearch ? r.entries.filter(e => e.state === 'new') : []);
+    let tab = isSearch ? 'all' : n(r, 'new') && choose ? 'new' : n(r, 'probably') ? 'probably' : 'all';
+    const list = h('div.list'), tabs = h('div.tabs');
+    const get = btn('', guard(async () => {
+      const chosen = r.entries.filter(e => picked.has(e));
+      await add(chosen, opts, now); found.replaceChildren();
+      toast(`${plural(chosen.length, 'video')} added to the queue.`, 'ok', 3000);
+    }), 'go');
+    const label = { new: ['New', 'green'], have: ['Already here', 'dim'], probably: ['Probably here', 'amber'] };
+    const draw = () => {
+      get.textContent = picked.size ? `${now ? 'Download' : 'Add'} ${picked.size}` : 'Nothing ticked'; get.disabled = !picked.size;
+      tabs.replaceChildren(...[['all', 'All'], ['new', 'New'], ['probably', 'Probably here'], ['have', 'Already here']]
+        .filter(([k]) => k === 'all' || n(r, k)).map(([k, t]) => btn(`${t} ${k === 'all' ? r.entries.length : n(r, k)}`, () => { tab = k; rows(); draw(); }, 'q s' + (k === tab ? ' on' : ''))),
+        h('div.grow'), btn('Tick all shown', () => { shown().forEach(e => picked.add(e)); rows(); draw(); }, 'q s'), btn('Untick all', () => { picked.clear(); rows(); draw(); }, 'q s'));
+    };
+    const shown = () => r.entries.filter(e => tab === 'all' || e.state === tab);
+    const rows = () => list.replaceChildren(...shown().map(e => h('label.found', {},
+      h('input', { type: 'checkbox', checked: picked.has(e), onchange: ev => { ev.target.checked ? picked.add(e) : picked.delete(e); draw(); } }),
+      picture(e.thumb), h('div.cut', { title: e.path ? `Matches ${e.path}` : e.title }, e.title || e.url, h('div.dim.small.cut', {}, e.path ? base(e.path) : e.uploader || '')),
+      h('span.dim', {}, e.live ? 'Live' : clock(e.duration)), h('span.' + label[e.state][1], {}, label[e.state][0]))));
+    const card = h('div.card', {}, h('div.row', {},
+      h('div.grow', {}, h('b.amber.cut', {}, r.title || 'Results'), h('div', {}, isSearch ? plural(r.entries.length, 'result') : counts(r)),
+        !choose && h('div.dim', {}, n(r, 'new') ? `The new ones are ${now ? 'downloading' : 'in the queue'}.` : 'Nothing new to download.')),
+      get, h('button.x', { title: 'Close', onclick: () => found.replaceChildren() }, '✕')));
+    if (r.entries.length) { card.append(h('div', { style: 'height:9px' }), tabs, list); rows(); draw(); }
+    if (!choose && !n(r, 'probably')) { tabs.hidden = list.hidden = get.hidden = true; card.firstChild.insertBefore(btn('See the list', e => { tabs.hidden = list.hidden = get.hidden = false; e.target.remove(); }, 'q'), get); }
+    found.replaceChildren(card);
+  }
+
+  // ---------------------------------------------------------------- queue
+  const els = new Map();
+  const STATE = { waiting: 'Waiting', running: 'Downloading', paused: 'Paused', done: 'Done', failed: 'Failed' };
+  function row(i) {
+    const bits = [i.percent != null && (i.state === 'running' || i.state === 'paused') && Math.round(i.percent) + '%', i.state === 'running' && i.speed && size(i.speed) + '/s', i.eta != null && i.state === 'running' && clock(i.eta) + ' left', i.state === 'done' && size(i.size)].filter(Boolean).join(' · ');
+    const act = (t, name, cls = 'q s') => btn(t, guard(() => OVM.call('downloads.' + name, { ids: [i.id] })), cls);
+    const acts = h('div.acts');
+    if (i.state === 'running') acts.append(act('Pause', 'pause'));
+    if (i.state === 'running' && i.can_finish) acts.append(act('Finish and keep', 'finish', 's'));
+    if (i.state === 'paused') acts.append(act('Resume', 'resume'));
+    if (i.state === 'failed') acts.append(...fixes(i));
+    if (i.state === 'done' && i.path) acts.append(btn('Play', guard(() => OVM.call('shell.open_path', { path: i.path })), 'q s'), btn('Show file', guard(() => OVM.call('shell.reveal', { path: i.path })), 'q s'));
+    acts.append(h('button.x', { title: 'Remove from the queue', onclick: guard(() => OVM.call('downloads.remove', { ids: [i.id] })) }, '✕'));
+    const color = { running: 'amber', done: 'green', failed: 'red' }[i.state] || 'dim';
+    const el = h('div.it', { draggable: i.state === 'waiting' }, picture(i.thumb),
+      h('div', { style: 'min-width:0' }, h('div.cut', { title: i.url }, i.title || i.url),
+        i.state === 'failed' && i.error ? h('div.red.small', {}, i.error.message, i.error.detail && h('details', {}, h('summary', {}, 'Details'), h('pre', {}, i.error.detail))) : (i.text || i.group_title) && h('div.dim.small.cut', {}, i.text || i.group_title),
+        i.state === 'running' && h('div.bar' + (i.percent == null ? '.busy' : ''), {}, h('i', i.percent == null ? {} : { style: `width:${i.percent}%` }))),
+      h('div', {}, h('div.' + color, {}, STATE[i.state]), h('div.dim.small', {}, bits)), acts);
+    el.dataset.id = i.id;
+    return el;
+  }
+  function fixes(i) {
+    const a = i.error && i.error.action, out = [];
+    if (a === 'sign_in') out.push(btn('Use my sign-in', guard(async () => {
+      if (!f.sign.value) { const ok = await confirmBox('Use your Firefox sign-in?', 'The app reads the sign-in from Firefox for this download only and does not save it. Chrome does not allow this. For Chrome, choose a sign-in file under Options.', 'Use Firefox'); if (!ok) return; f.sign.value = 'firefox'; }
+      await OVM.call('downloads.retry', { ids: [i.id], options: { sign_in: options().sign_in } }); await OVM.call('downloads.start');
+    }), 's'));
+    if (a === 'update_tools') out.push(btn('Update tools', () => Screens.settings.update(), 's'));
+    if (a === 'open_page') out.push(btn('Find it on the page', guard(async () => { const r = await track('Watching the page', cb => OVM.job('downloads.catch', { url: i.url }, cb)).done; if (r) toast('Found a video. It is in the queue.', 'ok'); }), 's'));
+    out.push(btn('Retry', guard(async () => { await OVM.call('downloads.retry', { ids: [i.id] }); await OVM.call('downloads.start'); }), 'q s'));
+    return out;
+  }
+  function put(i) {
+    const k = items.findIndex(x => x.id === i.id);
+    if (k < 0) return refresh();
+    items[k] = i;
+    const old = els.get(i.id), open = old && $('details[open]', old);
+    if (old && !old.contains(document.activeElement) && !open) { const el = row(i); old.replaceWith(el); els.set(i.id, el); }
+    else if (old) { if (old.dataset.state !== i.state) { const el = row(i); old.replaceWith(el); els.set(i.id, el); } }
+    foot();
+  }
+  function all(q) {
+    items = q.items; running = q.running; els.clear();
+    const scroll = $('.pad', root).scrollTop;
+    queue.replaceChildren(...(items.length ? items.map(i => { const el = row(i); el.dataset.state = i.state; els.set(i.id, el); return el; })
+      : [h('div.empty', {}, h('b', {}, 'Nothing in the queue'), 'Paste a link above to begin. Playlists only get the videos you don\'t have yet.')]));
+    $('.pad', root).scrollTop = scroll; foot();
+  }
+  function foot() {
+    const c = s => items.filter(i => i.state === s).length;
+    const speed = items.reduce((a, i) => a + (i.state === 'running' && i.speed || 0), 0);
+    run.textContent = `▶ Run batch${c('waiting') ? ` (${c('waiting')})` : ''}`; run.disabled = running || !c('waiting');
+    stop.disabled = !running; failedBtn.hidden = !c('failed');
+    $('#navQueue').textContent = c('running') + c('waiting') || '';
+    note.textContent = [c('running') && `${c('running')} downloading`, speed && size(speed) + '/s', `saving to ${State.workdir}`].filter(Boolean).join(' · '); note.title = State.workdir;
+  }
+  const refresh = () => OVM.call('downloads.queue').then(all, oops);
+
+  let dragId = null;
+  queue.addEventListener('dragstart', e => { const r = e.target.closest('.it'); dragId = r && r.dataset.id; r && r.classList.add('drag'); });
+  queue.addEventListener('dragover', e => { if (!dragId) return; e.preventDefault(); queue.querySelectorAll('.over').forEach(x => x.classList.remove('over')); const r = e.target.closest('.it'); r && r.classList.add('over'); });
+  queue.addEventListener('dragend', () => { dragId = null; queue.querySelectorAll('.over,.drag').forEach(x => x.classList.remove('over', 'drag')); });
+  queue.addEventListener('drop', guard(async e => {
+    const r = e.target.closest('.it'); if (!dragId || !r || r.dataset.id === dragId) return;
+    e.preventDefault(); const ids = items.map(i => String(i.id)), id = dragId; ids.splice(ids.indexOf(id), 1); ids.splice(ids.indexOf(r.dataset.id), 0, id);
+    await OVM.call('downloads.reorder', { ids: ids.map(x => items.find(i => String(i.id) === x).id) });
+  }));
+  root.addEventListener('dragover', e => { if (!dragId) e.preventDefault(); });
+  root.addEventListener('drop', e => { if (dragId) return; const t = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text'); if (/https?:/.test(t)) { e.preventDefault(); box.value = t; go(false); } });
+
+  root.append(h('div.pad', {}, h('h1', {}, 'Download'),
+    h('div.row', {}, box, btn('Add to queue', () => go(false)), btn('Download now', () => go(true), 'go')),
+    h('div.row.wrap', { style: 'margin-top:9px' }, preset, btn('Options', () => { more.hidden = !more.hidden; }, 'q'), h('span.dim.cut.grow', { id: 'dlFolder' }), btn('Change folder', guard(() => chooseFolder()), 'q')),
+    more, found, h('div.card', {}, h('div.row', { style: 'margin-bottom:9px' }, h('h2.grow', {}, 'Queue'), btn('Clear done', guard(() => OVM.call('downloads.clear_done')), 'q s')), queue)),
+  h('div.foot', {}, run, stop, failedBtn, note));
+
+  OVM.on('downloads.item', put); OVM.on('downloads.queue', all); OVM.on('connected', refresh);
+  return {
+    async init() {
+      const s = State.info.settings;
+      f.own.checked = !!s.own_folder; f.thumb.checked = !!s.embed_thumb; if (s.limit_rate) f.rate.value = +(s.limit_rate / 1048576).toFixed(2);
+      presets = await OVM.call('downloads.presets');
+      preset.append(...presets.map(p => h('option', { value: p.id }, p.label))); if (s.preset && presets.some(p => p.id === s.preset)) preset.value = s.preset;
+      this.folder(); await refresh();
+    },
+    folder() { $('#dlFolder').textContent = 'Saving to ' + State.workdir; foot(); },
+    show() { box.focus(); },
+  };
+})();
