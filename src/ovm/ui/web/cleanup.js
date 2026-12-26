@@ -16,7 +16,7 @@ Screens.cleanup = (() => {
   }), 'go');
   const KIND = { identical: ['Identical copies', 'green'], same_video: ['Same video, different file', 'amber'], maybe: ['Might be the same', 'dim'] };
   const victims = () => groups.filter(g => on.has(g.id)).flatMap(g => g.files.filter(f => f.path !== keep.get(g.id)));
-  const stamp = f => ({ path: f.path, size: f.size, mtime: f.mtime });
+  const stamp = f => ({ path: f.path, size: f.size, mtime: f.mtime, key: f.key });
   // Take files out of the results; a group needs a kept file and a copy.
   function drop(gone) {
     const before = groups.length;
@@ -30,8 +30,8 @@ Screens.cleanup = (() => {
   const remove = btn('', guard(async () => {
     const v = victims();
     if (!await confirmBox('Move the extra copies to the Recycle Bin?', `${plural(v.length, 'file')}, ${size(v.reduce((a, f) => a + f.size, 0))}. The ones marked Keep stay. You can get the others back from the Recycle Bin.`, 'Move to Recycle Bin', 'bad')) return;
-    const act = groups.filter(g => on.has(g.id)).map(g => ({ keep: stamp(g.files.find(f => f.path === keep.get(g.id))), extras: g.files.filter(f => f.path !== keep.get(g.id)).map(stamp) }));
-    const r = await OVM.call('folder.recycle_copies', { groups: act }), failed = new Set(r.failed.map(f => f.path));
+    const act = groups.filter(g => on.has(g.id)).map(g => ({ kind: g.kind, keep: stamp(g.files.find(f => f.path === keep.get(g.id))), extras: g.files.filter(f => f.path !== keep.get(g.id)).map(stamp) }));
+    const r = await track('Moving copies to the Recycle Bin', cb => OVM.job('folder.recycle_copies', { groups: act }, cb)).done, failed = new Set(r.failed.map(f => f.path));
     if (failed.size) toast(`${plural(failed.size, 'file')} could not be moved. ${r.failed[0].message}`, 'bad', 9000); else toast(`${plural(v.length, 'file')} moved to the Recycle Bin.`, 'ok');
     drop(new Set(v.map(f => f.path).filter(p => !failed.has(p)))); fresh();
   }), 'bad');

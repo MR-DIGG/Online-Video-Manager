@@ -124,7 +124,7 @@ Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapter
 ### folder
 
 ```
-File {path, name, folder, size, mtime, kind: "video"|"audio"|"other", duration, width, height, media, status}
+File {path, name, folder, size, mtime, kind: "video"|"audio"|"other", duration, width, height, media, status, key}
 ```
 
 `status` is a list: `"landed"` (arrived since the app opened), `"new"` (last 24
@@ -136,7 +136,7 @@ or only `new` means sorted in. It is worked out each time and never saved.
 - Pictures at `thumb/?path=<path>` (jpeg, held in memory)
 - `scan(folders, recursive, deep=False)` (exact copies; `deep` also finds the same video in another quality, and broken files) → job `{groups: [{id, kind: "identical"|"same_video"|"maybe", why, files: [File], keep: path}], broken: [{path, why}], note: text or null}`
 - `not_duplicates(paths)` (this session only), `recycle(paths)` → `{done, failed: [{path,message}]}`
-- `recycle_copies([{keep, extras}])` (each `{path,size,mtime}`) → same; refuses what changed since the scan.
+- `recycle_copies([{kind, keep, extras}])` (each `{path,size,mtime,key}`) → job, same result; refuses what changed since the scan.
   `changed_files(files)` → paths that are gone or different
 - `rename_preview(paths, template, start, pad, order)` → `[{path, old, new, problem}]`;
   `rename(items)` → `{done, failed}`; `undo_rename()`; `can_undo()`

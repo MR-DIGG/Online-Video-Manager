@@ -158,7 +158,7 @@ def demo_folder(app):
     app.api("folder.not_duplicates")(lambda paths: None)
 
     app.api("folder.changed_files")(lambda files: [f["path"] for f in files if f["path"] not in [x["path"] for x in demo_files()]])
-    app.api("folder.recycle_copies")(lambda groups: recycle([f["path"] for g in groups for f in g["extras"]]))
+    app.api("folder.recycle_copies")(lambda groups: app.jobs.start("r", "Recycling", lambda job: recycle([f["path"] for g in groups for f in g["extras"]])))
 
     @app.api("folder.recycle")
     def recycle(paths):
