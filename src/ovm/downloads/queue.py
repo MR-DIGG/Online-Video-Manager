@@ -350,7 +350,14 @@ class Queue:
             with self._lock:
                 item.entry = e = dict(found["entries"][0], url=e["url"], state=e["state"])
                 item.listed = True
+                # only now is it clear which video this is, and a playlist may
+                # have brought the same one in the meantime
+                twin = any(i is not item and i.state in (WAITING, RUNNING, PAUSED)
+                           and i.key() == item.key() for i in self._items)
             self._tell(item)
+            if twin:
+                self._change(item, text="Already in the queue")
+                return None
 
         folder = o.folder
         if o.own_folder:

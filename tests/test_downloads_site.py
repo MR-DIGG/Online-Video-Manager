@@ -270,6 +270,21 @@ def test_one_video_is_not_fetched_twice(app, site):
     assert len([n for n in names(app) if "aaa1" in n]) == 2
 
 
+def test_a_playlist_overtakes_a_link_to_the_same_video(app, site, monkeypatch):
+    sites, real = app.downloads.sites, app.downloads.sites.look
+
+    def look_later(url, *args, **kw):
+        if "/watch/" in url:            # until the playlist's videos are queued
+            until(app, lambda items: len(items) == 5)
+        return real(url, *args, **kw)
+    monkeypatch.setattr(sites, "look", look_later)
+    app.call("downloads.add", {"entries": [site.url + "/watch/ccc3", site.url + "/list/mix"]})
+    items = finish(app)
+    assert all(i["state"] == "done" for i in items), items
+    assert items[0]["text"] == "Already in the queue"
+    assert len(names(app)) == 3, names(app)
+
+
 def test_pause_resume_stop_and_order(app, site):
     site.slow = 0.05
     app.settings.set("parallel", 1)
