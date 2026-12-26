@@ -49,3 +49,25 @@ class OvmShelfIE(InfoExtractor):
         root, lid = self._match_valid_url(url).group("root", "id")
         return self.playlist_result(
             [self.url_result(f"{root}/list/{lid}", OvmListIE, lid, "My: mix")], lid, "Shelf")
+
+
+class OvmPostIE(InfoExtractor):
+    """One page with several videos on it."""
+    _VALID_URL = r"(?P<root>http://127\.0\.0\.1:\d+)/post/(?P<id>\w+)"
+
+    def _real_extract(self, url):
+        root, lid = self._match_valid_url(url).group("root", "id")
+        data = self._download_json(f"{root}/api/list/{lid}", lid)
+        return self.playlist_result(
+            [self._download_json(f"{root}/api/video/{e['id']}", lid) for e in data["entries"]],
+            lid, "Post")
+
+
+class OvmIndexIE(InfoExtractor):
+    """Plain links to files that all have the same name."""
+    _VALID_URL = r"(?P<root>http://127\.0\.0\.1:\d+)/index/(?P<id>\w+)"
+
+    def _real_extract(self, url):
+        root, vid = self._match_valid_url(url).group("root", "id")
+        info = self._download_json(f"{root}/api/video/{vid}", vid)
+        return dict(info, id="index", title="index", extractor_key="Generic")

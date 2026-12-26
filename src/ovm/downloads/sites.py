@@ -374,17 +374,25 @@ class Sites:
     def details(self, items, control, each, sign_in=None, fmt=(), workers=2):
         """Full details for several videos, (key, entry). each(key, info) is
         called from `workers` threads as they come in. Videos the site has
-        nothing on are left out; a site that refuses raises its Failure."""
+        nothing on are left out; a site that refuses raises its Failure. An
+        entry that is itself a list gives only {"_type": "playlist"}."""
         problems = []
 
         def run(chunk):
             urls = {key: e["url"] for key, e in chunk}
             keys = {url: key for key, url in urls.items()}
+            lists = set()
             method = self._works.get(urlparse(chunk[0][1]["url"]).hostname, PLAIN)
             if method == SECOND:
                 return
 
             def got(info):
+                listing = keys.get(info.get("playlist_webpage_url"))
+                if listing is not None:         # not one video, but a whole list
+                    if listing not in lists:
+                        lists.add(listing)
+                        each(listing, {"_type": "playlist"})
+                    return
                 key = keys.get(info.get("original_url"))
                 if key is not None and not info.get("playlist_id") \
                         and not str(info.get("_type") or "").startswith("url"):

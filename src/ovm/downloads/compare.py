@@ -168,6 +168,8 @@ class Comparer:
         """(HAVE, path), (NEW, None) or (UNKNOWN, None)."""
         if key in self.known:
             return HAVE, self.known[key]
+        if info.get("_type") == "playlist":     # its videos are compared one by one later
+            return NEW, None
         verdict, path = UNKNOWN, None
         for fmt in self._qualities(info):
             try:

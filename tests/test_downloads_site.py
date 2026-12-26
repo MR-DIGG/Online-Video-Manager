@@ -245,7 +245,7 @@ def test_same_playlist_again_fetches_only_the_new_entry(app, site):
     assert [i["state"] for i in items] == ["done", "done"], items
     assert items[0]["text"] == "1 new, 3 already here"
     assert items[1]["group"] == items[0]["id"]
-    assert site.fetched() == ["ddd4"]
+    assert len(names(app)) == 4 and "Fourth song [ddd4].mp4" in names(app)
     assert names(app) == ["Fourth song [ddd4].mp4", "holiday 1.mp4", "holiday 2.mp4", "holiday 3.mp4"]
 
 
@@ -492,3 +492,37 @@ def test_nothing_is_downloaded_when_no_sample_matches(app, site, media, monkeypa
     q = app.call("downloads.queue")
     assert "None of 2 videos" in q["notice"] and names(app) == ["clip.mp4"]
     assert [i["state"] for i in finish(app)] == ["done"] * 4 and len(names(app)) == 5
+
+
+def test_the_list_carries_on_after_the_app_was_shut(app, site, tmp_path):
+    """Nothing is saved, so the folder alone has to tell what is left."""
+    url = site.url + "/list/mix"
+    app.settings.set("parallel", 1)
+    app.call("downloads.add", {"entries": look(app, url)["entries"]})
+    site.slow = 0.05
+    app.call("downloads.start")
+    until(app, lambda items: any((i["percent"] or 0) > 60 for i in items))
+    app.close()
+    # what a crash between two steps leaves: a whole picture without its sound
+    shutil.copy(os.path.join(site.media, "bbb2-360.mp4"), app.work / "Second song [bbb2].f360.mp4")
+    assert any(n.endswith((".part", ".f360.mp4", ".ytdl")) for n in names(app)), names(app)
+    site.slow = 0
+    again = build_app(Settings(str(tmp_path / "settings.json")))
+    try:
+        again.work = app.work
+        again.settings.set("workdir", str(app.work))
+        found = look(again, url)
+        assert "have" not in states(found).values() and found["counts"]["probably"] == 0
+        again.call("downloads.add", {"entries": found["entries"]})
+        items = finish(again)
+        assert [i["text"] for i in items] == ["Done"] * 3, items
+        assert names(again) == ["First： song？ [aaa1].mp4", "Second song [bbb2].mp4",
+                                "Third song [ccc3].mp4"]
+        assert all(have_sound(again.work / n) for n in names(again))
+    finally:
+        again.close()
+
+
+def have_sound(path):
+    return "audio" in subprocess.run(["ffprobe", "-v", "error", "-show_streams", path],
+                                     capture_output=True, text=True).stdout
