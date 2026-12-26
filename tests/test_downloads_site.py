@@ -397,6 +397,15 @@ def test_live_recording_can_be_finished(app, site, tmp_path):
     assert names(app) == [os.path.basename(item["path"])]
 
 
+def test_a_site_that_refuses_is_not_asked_again_and_again(app, site):
+    for i, v in enumerate(VIDEOS):
+        shutil.copy(site.media / f"{v}-360.mp4", app.work / f"x{i}.mp4")
+        site.errors[v] = "Sign in to confirm you're not a bot"
+    site.lists["mix"] = list(VIDEOS)
+    found = look(app, site.url + "/list/mix")
+    assert found["counts"]["probably"] == 4     # nothing is downloaded on a guess
+
+
 def test_a_video_caught_on_a_page(app, site):
     page = site.url + "/page/x"
     app.call("downloads.add", {"entries": [page]})

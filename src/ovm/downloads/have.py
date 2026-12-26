@@ -25,6 +25,7 @@ NEW, HAVE, PROBABLY = "new", "have", "probably"
 ROUNDED = 1.25      # seconds: sites round lengths up, down or to the nearest
 EXACT = 0.2         # seconds: when the site gives an exact length
 EXTRAS = 300_000    # bytes that subtitles or a small cover picture can add
+ASK_LIMIT = 100     # videos without a listed length that are worth asking about
 TAG = re.compile(r"\[([^\[\]]+)\](?: \([^()]*\))*$")
 PART = re.compile(r"\((?:\d+h)?\d+m\d\ds-(?:(?:\d+h)?\d+m\d\ds|end)\)")
 FRAGMENT = re.compile(r"\.f\d+[\w-]*$|\.temp$")
@@ -46,6 +47,12 @@ def name_id(path):
         return None
     m = TAG.search(s)
     return m.group(1) if m else None
+
+
+def _is_id(tag):
+    """Looks like a YouTube id rather than a word such as "REMASTERED"."""
+    return bool(re.fullmatch(r"[\w-]{11}", tag)) and sum(
+        bool(re.search(p, tag)) for p in ("[a-z]", "[A-Z]", r"\d")) >= 2
 
 
 def plain(text):
@@ -227,7 +234,9 @@ def match(entries, files, kind=VIDEO, ask=None, converted=False, types=None,
         else:
             rest.append(n)
 
-    order = sorted((files[i].duration, i) for i in free if files[i].duration is not None)
+    # a file that still names another video's id isn't this one
+    order = sorted((files[i].duration, i) for i in free if files[i].duration is not None
+                   and not _is_id(name_id(files[i].path) or ""))
     lengths = [d for d, _ in order]
 
     def close(seconds, slack):
@@ -236,11 +245,14 @@ def match(entries, files, kind=VIDEO, ask=None, converted=False, types=None,
             yield order[k][1]
             k += 1
 
-    unclear = {}
+    unclear, blank = {}, 0
     for n in rest:
         d = _number(entries[n].get("duration"))
         found = list(close(d, ROUNDED)) if d else []
-        if found:
+        if not d and order and blank < ASK_LIMIT:   # YouTube's lists of Shorts, for one
+            blank += 1
+            unclear[n] = found
+        elif found:
             unclear[n] = found
     if not unclear:
         return result
@@ -249,8 +261,12 @@ def match(entries, files, kind=VIDEO, ask=None, converted=False, types=None,
     pairs = []
     for n, found in unclear.items():
         info = infos.get(n)
+        length = _number(entries[n].get("duration"))
+        if not length:
+            length = _number((info or {}).get("duration"))
+            found = list(close(length, ROUNDED)) if length else []
         for i in found:
-            gap = abs(files[i].duration - entries[n]["duration"])
+            gap = abs(files[i].duration - length)
             state, gap = compare(info, files[i], kind, converted, extra) if info else (PROBABLY, gap)
             if state != NEW:
                 pairs.append((state != HAVE, gap, n, i))
