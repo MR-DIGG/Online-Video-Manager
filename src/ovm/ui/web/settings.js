@@ -9,7 +9,10 @@ Screens.settings = (() => {
   }
   async function update() {
     if (running) return; running = up.disabled = true;
-    try { await track('Updating tools', cb => OVM.job('downloads.update_tools', {}, cb)).done; toast('The tools are up to date.', 'ok'); } catch (e) { oops(e); } finally { running = up.disabled = false; load(); }
+    try {
+      const r = await track('Updating tools', cb => OVM.job('downloads.update_tools', {}, cb)).done; const bad = (r && r.problems) || [];
+      if (bad.length) oops({ message: `Couldn't update ${bad.map(x => x.id).join(', ')}. The rest is up to date.`, detail: bad.map(x => `${x.message} ${x.detail}`).join('\n') });
+      else toast('The tools are up to date.', 'ok'); } catch (e) { oops(e); } finally { running = up.disabled = false; load(); }
   }
   root.append(h('div.pad', {}, h('h1', {}, 'Settings'),
     h('div.card', {}, h('h2', {}, 'Downloads'), h('p', {}, h('label.c', {}, first, 'Show the list before downloading a playlist')), h('p', {}, h('label.c', {}, 'Downloads at the same time', par))),

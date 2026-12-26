@@ -6,7 +6,7 @@
   const waiting = new Map();     // job id -> {resolve, reject, onProgress}
 
   class OvmError extends Error {
-    constructor(e) { super(e.message); this.code = e.code; this.detail = e.detail || ''; }
+    constructor(e) { super(e.message); this.code = e.code; this.detail = e.detail || ''; this.action = e.action || null; }
   }
 
   // await OVM.call('folder.list', {path}) -> result, or throws OvmError

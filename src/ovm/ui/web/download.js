@@ -62,7 +62,7 @@ Screens.download = (() => {
   });
 
   async function one(url, opts, now, many) {
-    const r = await lookup('Reading the link', cb => OVM.job('downloads.look', { url, folder: opts.folder }, cb));
+    const r = await lookup('Reading the link', cb => OVM.job('downloads.look', { url, folder: opts.folder, sign_in: opts.sign_in }, cb), e => broken(e, url, opts, now));
     if (!r) return;
     const fresh = r.entries.filter(e => e.state === 'new');
     const single = r.entries.length === 1;
@@ -78,20 +78,65 @@ Screens.download = (() => {
     const r = await lookup('Searching', cb => OVM.job('downloads.search', { query, limit: 25, folder: opts.folder }, cb));
     if (r) show(r, opts, false, true, true);
   };
-  async function lookup(title, job) {
+  async function lookup(title, job, failed) {
     if (look) look.cancel();
     found.replaceChildren(h('div.card', {}, h('div.row', {}, h('div.grow', {}, title + '…'), btn('Cancel', () => t.cancel(), 'q s')), h('div.bar.busy', {}, h('i'))));
+    let error;
     const t = look = job(j => { const d = $('.grow', found); if (d && j.text) d.textContent = j.text; });
-    try { return await t.done; } catch (e) { if (e.code === 'cancelled') return null; throw e; }
+    try { return await t.done; } catch (e) { if (e.code === 'cancelled') return null; if (!failed || !e.action) throw e; error = e; }
     finally { if (look === t) { look = null; found.replaceChildren(); } }
+    failed(error); return null;
   }
   async function add(entries, opts, now) {
     await OVM.call('downloads.add', { entries, options: opts });
     if (now) await OVM.call('downloads.start');
   }
 
+  // A link that couldn't be read, with the same ways out as a failed download.
+  function broken(e, url, opts, now) {
+    const again = extra => { found.replaceChildren(); return one(url, { ...opts, ...extra }, now, false); };
+    found.replaceChildren(h('div.card', {}, h('div.row', {}, h('div.grow', { style: 'min-width:0' }, h('div.red', {}, e.message), h('div.dim.small.cut', {}, url)),
+      ...ways(e, url, again, () => found.replaceChildren()), h('button.x', { title: 'Close', onclick: () => found.replaceChildren() }, '✕')),
+      e.detail && h('details', {}, h('summary', {}, 'Details'), h('pre', {}, e.detail))));
+  }
+  function ways(error, url, again, done = () => {}) {
+    const a = error && error.action, out = [];
+    if (a === 'sign_in') out.push(btn('Use my sign-in', guard(async () => {
+      if (!f.sign.value) { const ok = await confirmBox('Use your Firefox sign-in?', 'The app reads the sign-in from Firefox while it is open and does not save it. Chrome does not allow this. For Chrome, choose a sign-in file under Options.', 'Use Firefox'); if (!ok) return; f.sign.value = 'firefox'; }
+      await again({ sign_in: options().sign_in });
+    }), 's'));
+    if (a === 'update_tools') out.push(btn('Update tools', () => Screens.settings.update(), 's'));
+    if (a === 'open_page') out.push(btn('Find it on the page', guard(async () => {
+      await track('Watching the page', cb => OVM.job('downloads.catch', { url }, cb)).done;
+      done();
+      toast('Found the video. It is in the queue.', 'ok');
+    }), 's'));
+    out.push(btn('Retry', guard(() => again()), 'q s'));
+    return out;
+  }
+
+  // The real qualities of one video, with sizes.
+  const exact = guard(async () => {
+    const links = box.value.match(/https?:\/\/\S+/g) || [], opts = options();
+    if (links.length !== 1) throw new Error('Paste the link of one video first.');
+    const url = links[0];
+    const r = await lookup('Reading the qualities', cb => OVM.job('downloads.formats', { url, sign_in: opts.sign_in }, cb), e => broken(e, url, opts, false));
+    if (!r) return;
+    if (!r.formats.length) throw new Error('This site offers only one quality.');
+    const pick = h('select', { size: Math.min(10, Math.max(3, r.formats.length)), style: 'width:100%' }, ...r.formats.map((x, i) => h('option', { value: x.id, selected: !i }, [x.label, x.ext, x.size && size(x.size)].filter(Boolean).join(' · '))));
+    const subs = r.subtitles.map(s => h('label.c', {}, h('input', { type: 'checkbox', value: s.lang, checked: opts.subtitles.includes(s.lang) }), s.name));
+    const get = now => async () => {
+      const langs = subs.map(l => l.firstChild).filter(x => x.checked).map(x => x.value);
+      const sound = (presets.find(p => p.id === opts.preset) || {}).kind === 'audio';
+      await add([url], { ...opts, preset: sound ? presets.find(p => p.kind !== 'audio').id : opts.preset, format_id: pick.value, subtitles: subs.length ? langs : opts.subtitles }, now);
+      if (box.value.trim() === url) box.value = '';
+    };
+    dialog('Choose the exact quality', [pick, subs.length && h('p', {}, 'Subtitles'), subs.length && h('div.subs', {}, ...subs)].filter(Boolean),
+      [['Add to queue', get(false)], ['Download now', get(true), 'go']]);
+  });
+
   const n = (r, s) => r.entries.filter(e => e.state === s).length;
-  const counts = r => [`${n(r, 'new')} new`, `${n(r, 'have')} already here`, n(r, 'probably') && `${n(r, 'probably')} probably here`].filter(Boolean).join(' · ');
+  const counts = r => [`${n(r, 'new')} new`, `${n(r, 'have')} already here`, n(r, 'probably') && `${n(r, 'probably')} probably here`, r.gone && `${r.gone} private or deleted`].filter(Boolean).join(' · ');
 
   // The card for a playlist, a channel or search results. choose: nothing has
   // been queued yet, so the ticks decide.
@@ -136,7 +181,8 @@ Screens.download = (() => {
     if (i.state === 'running') acts.append(act('Pause', 'pause'));
     if (i.state === 'running' && i.can_finish) acts.append(act('Finish and keep', 'finish', 's'));
     if (i.state === 'paused') acts.append(act('Resume', 'resume'));
-    if (i.state === 'failed') acts.append(...fixes(i));
+    if (i.state === 'failed') acts.append(...ways(i.error, i.url, async options => { await OVM.call('downloads.retry', { ids: [i.id], options }); await OVM.call('downloads.start'); }));
+    if (i.probably && i.probably.length) acts.append(btn(`Look at ${i.probably.length} probably here`, () => { show({ title: i.title, entries: i.probably }, options(), true, false); $('.pad', root).scrollTop = 0; }, 'q s'));
     if (i.state === 'done' && i.path) acts.append(btn('Play', guard(() => OVM.call('shell.open_path', { path: i.path })), 'q s'), btn('Show file', guard(() => OVM.call('shell.reveal', { path: i.path })), 'q s'));
     acts.append(h('button.x', { title: 'Remove from the queue', onclick: guard(() => OVM.call('downloads.remove', { ids: [i.id] })) }, '✕'));
     const color = { running: 'amber', done: 'green', failed: 'red' }[i.state] || 'dim';
@@ -147,17 +193,6 @@ Screens.download = (() => {
       h('div', {}, h('div.' + color, {}, STATE[i.state]), h('div.dim.small', {}, bits)), acts);
     el.dataset.id = i.id;
     return el;
-  }
-  function fixes(i) {
-    const a = i.error && i.error.action, out = [];
-    if (a === 'sign_in') out.push(btn('Use my sign-in', guard(async () => {
-      if (!f.sign.value) { const ok = await confirmBox('Use your Firefox sign-in?', 'The app reads the sign-in from Firefox for this download only and does not save it. Chrome does not allow this. For Chrome, choose a sign-in file under Options.', 'Use Firefox'); if (!ok) return; f.sign.value = 'firefox'; }
-      await OVM.call('downloads.retry', { ids: [i.id], options: { sign_in: options().sign_in } }); await OVM.call('downloads.start');
-    }), 's'));
-    if (a === 'update_tools') out.push(btn('Update tools', () => Screens.settings.update(), 's'));
-    if (a === 'open_page') out.push(btn('Find it on the page', guard(async () => { const r = await track('Watching the page', cb => OVM.job('downloads.catch', { url: i.url }, cb)).done; if (r) toast('Found a video. It is in the queue.', 'ok'); }), 's'));
-    out.push(btn('Retry', guard(async () => { await OVM.call('downloads.retry', { ids: [i.id] }); await OVM.call('downloads.start'); }), 'q s'));
-    return out;
   }
   function put(i) {
     const k = items.findIndex(x => x.id === i.id);
@@ -199,7 +234,7 @@ Screens.download = (() => {
 
   root.append(h('div.pad', {}, h('h1', {}, 'Download'),
     h('div.row', {}, box, btn('Add to queue', () => go(false)), btn('Download now', () => go(true), 'go')),
-    h('div.row.wrap', { style: 'margin-top:9px' }, preset, btn('Options', () => { more.hidden = !more.hidden; }, 'q'), h('span.dim.cut.grow', { id: 'dlFolder' }), btn('Change folder', guard(() => chooseFolder()), 'q')),
+    h('div.row.wrap', { style: 'margin-top:9px' }, preset, btn('Exact quality', exact, 'q', { title: 'Choose among the qualities the site has for this video' }), btn('Options', () => { more.hidden = !more.hidden; }, 'q'), h('span.dim.cut.grow', { id: 'dlFolder' }), btn('Change folder', guard(() => chooseFolder()), 'q')),
     more, found, h('div.card', {}, h('div.row', { style: 'margin-bottom:9px' }, h('h2.grow', {}, 'Queue'), btn('Clear done', guard(() => OVM.call('downloads.clear_done')), 'q s')), queue)),
   h('div.foot', {}, run, stop, failedBtn, note));
 
@@ -209,7 +244,8 @@ Screens.download = (() => {
       const s = State.info.settings;
       f.own.checked = !!s.own_folder; f.thumb.checked = !!s.embed_thumb; if (s.limit_rate) f.rate.value = +(s.limit_rate / 1048576).toFixed(2);
       presets = await OVM.call('downloads.presets');
-      preset.append(...presets.map(p => h('option', { value: p.id }, p.label))); if (s.preset && presets.some(p => p.id === s.preset)) preset.value = s.preset;
+      const group = (t, kind) => { const l = presets.filter(p => (p.kind || 'video') === kind); return l.length && h('optgroup', { label: t }, ...l.map(p => h('option', { value: p.id }, p.label))); };
+      preset.append(...[group('Video', 'video'), group('Sound', 'audio')].filter(Boolean)); if (s.preset && presets.some(p => p.id === s.preset)) preset.value = s.preset;
       this.folder(); await refresh();
     },
     folder() { $('#dlFolder').textContent = 'Saving to ' + State.workdir; foot(); },

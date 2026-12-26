@@ -1,0 +1,402 @@
+"""The whole download path against a pretend video site on this computer, with
+the real yt-dlp, gallery-dl and ffmpeg. Skipped where those are missing."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+if not all(map(shutil.which, ("yt-dlp", "gallery-dl", "ffmpeg", "ffprobe"))):
+    pytest.skip("needs yt-dlp, gallery-dl and ffmpeg", allow_module_level=True)
+
+from ovm.downloads import tools  # noqa: E402
+from ovm.downloads.sites import Sites  # noqa: E402
+from ovm.ui.shell import build_app  # noqa: E402
+from ovm.util import Settings  # noqa: E402
+
+PLUGINS = os.path.abspath(os.path.dirname(__file__))      # holds fake_site/
+VIDEOS = {"aaa1": ("First: song?", 6.4, 440), "bbb2": ("Second song", 6.4, 550),
+          "ccc3": ("Third song", 9.2, 660), "ddd4": ("Fourth song", 12.0, 770)}
+
+
+def ff(*args):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True)
+
+
+@pytest.fixture(scope="session")
+def media(tmp_path_factory):
+    """Picture and sound in separate files, the way big sites keep them."""
+    d = tmp_path_factory.mktemp("media")
+    for n, (vid, (_title, secs, tone)) in enumerate(VIDEOS.items()):
+        for h in (180, 360):
+            ff("-f", "lavfi", "-i", f"testsrc2=s={h * 16 // 9 // 2 * 2}x{h}:r=25:d={secs}",
+               "-vf", f"hue=h={n * 80}", "-c:v", "libx264", "-preset", "ultrafast",
+               "-crf", 30 - 3 * n, "-g", 25, "-movflags", "+faststart", d / f"{vid}-{h}.mp4")
+        ff("-f", "lavfi", "-i", f"sine=f={tone}:d={secs}", "-c:a", "aac", d / f"{vid}-a.m4a")
+    return d
+
+
+class Site:
+    def __init__(self, media):
+        self.media = media
+        self.lists = {"mix": ["aaa1", "bbb2", "ccc3"]}
+        self.errors = {}
+        self.no_sizes = False
+        self.slow = 0
+        self.hits = []
+        self.live = None
+        site = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def reply(self, body, ctype="application/json", code=200):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+
+            def do_HEAD(self):
+                self.do_GET()
+
+            def do_GET(self):
+                path = self.path.split("?")[0]
+                site.hits.append(path)
+                p = path.strip("/").split("/")
+                try:
+                    if p[:2] == ["api", "video"]:
+                        return self.reply(json.dumps(site.video(p[2])).encode())
+                    if p[:2] == ["api", "list"]:
+                        return self.reply(json.dumps({"title": "My: mix", "entries": [
+                            {"id": v, "title": VIDEOS[v][0], "duration": round(VIDEOS[v][1])}
+                            for v in site.lists[p[2]]]}).encode())
+                    if p[0] == "live":
+                        return self.file(os.path.join(site.live, p[1]))
+                    if p[0] in ("file", "browser"):
+                        if p[0] == "browser" and not self.headers.get("Sec-Ch-Ua"):
+                            return self.reply(b"no robots", "text/plain", 403)
+                        return self.file(os.path.join(site.media, p[1]))
+                    if p[0] == "page":
+                        return self.reply(b"<html><title>Just text</title></html>", "text/html")
+                    self.reply(b"gone", "text/plain", 404)
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+
+            def file(self, path):
+                try:
+                    data = open(path, "rb").read()
+                except OSError:
+                    return self.reply(b"gone", "text/plain", 404)
+                start, end = 0, len(data) - 1
+                rng = self.headers.get("Range")
+                if rng:
+                    a, b = rng.split("=")[1].split("-")
+                    start, end = int(a or 0), min(int(b or end), end)
+                    if start > end:
+                        return self.reply(b"", "text/plain", 416)
+                self.send_response(206 if rng else 200)
+                if rng:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl"
+                                 if path.endswith("m3u8") else "video/mp4")
+                self.send_header("Content-Length", str(end + 1 - start))
+                self.end_headers()
+                if self.command == "HEAD":
+                    return
+                for i in range(start, end + 1, 4096):
+                    self.wfile.write(data[i:min(i + 4096, end + 1)])
+                    if site.slow:
+                        time.sleep(site.slow)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def video(self, vid):
+        if vid in self.errors:
+            return {"error": self.errors[vid]}
+        title, secs, _ = VIDEOS[vid]
+        formats = []
+        for name, h in ((f"{vid}-a.m4a", None), (f"{vid}-180.mp4", 180), (f"{vid}-360.mp4", 360)):
+            f = {"format_id": name.split("-")[1].split(".")[0], "url": f"{self.url}/file/{name}",
+                 "ext": name[-3:], "acodec": "none" if h else "mp4a",
+                 "vcodec": "avc1" if h else "none",
+                 "tbr": os.path.getsize(self.media / name) * 8 / secs / 1000}
+            if h:
+                f.update(height=h, width=h * 16 // 9 // 2 * 2)
+            if not self.no_sizes:
+                f["filesize"] = os.path.getsize(self.media / name)
+            formats.append(f)
+        return {"id": vid, "title": title, "duration": round(secs), "uploader": "Some: channel",
+                "formats": formats, "subtitles": {"en": [{"ext": "srt", "data":
+                "1\n00:00:01,000 --> 00:00:02,000\nhello\n"}]},
+                "chapters": [{"start_time": 0, "end_time": 3, "title": "Intro"},
+                             {"start_time": 3, "end_time": secs, "title": "Rest"}]}
+
+    def fetched(self):
+        return sorted({h.split("/")[-1].split("-")[0] for h in self.hits if h.startswith("/file/")})
+
+
+@pytest.fixture
+def site(media):
+    s = Site(media)
+    yield s
+    s.httpd.shutdown()
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch):
+    base = Sites.base
+    monkeypatch.setattr(Sites, "base", lambda *a: base(*a) + ["--plugin-dirs", PLUGINS])
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "data"))
+    # nothing may be fetched from the internet
+    monkeypatch.setattr(tools, "GETTERS", {})
+    monkeypatch.setattr(tools, "install", lambda *a, **k: (_ for _ in ()).throw(
+        tools.UserError("no internet in tests", "tool_failed")))
+    work = tmp_path / "videos"
+    work.mkdir()
+    a = build_app(Settings(str(tmp_path / "settings.json")))
+    a.settings.set("workdir", str(work))
+    a.work = work
+    yield a
+    a.close()
+
+
+def result(job, timeout=90):
+    assert job.wait(timeout), job.text
+    assert job.state == "done", job.error
+    return job.result
+
+
+def look(app, url):
+    return result(app.call("downloads.look", {"url": url}))
+
+
+def finish(app, timeout=120):
+    """Run the queue to its end and return the items."""
+    app.call("downloads.start")
+    end = time.time() + timeout
+    while time.time() < end:
+        q = app.call("downloads.queue")
+        if not q["running"]:
+            return q["items"]
+        time.sleep(0.05)
+    raise AssertionError(q)
+
+
+def until(app, test, timeout=60):
+    end = time.time() + timeout
+    while time.time() < end:
+        items = app.call("downloads.queue")["items"]
+        if test(items):
+            return items
+        time.sleep(0.03)
+    raise AssertionError(items)
+
+
+def names(app):
+    return sorted(os.path.relpath(os.path.join(d, f), app.work)
+                  for d, _, fs in os.walk(app.work) for f in fs)
+
+
+def states(found):
+    return {e["id"]: e["state"] for e in found["entries"]}
+
+
+def test_same_playlist_again_fetches_only_the_new_entry(app, site):
+    url = site.url + "/list/mix"
+    first = look(app, url)
+    assert first["kind"] == "playlist" and first["counts"] == {"new": 3, "have": 0, "probably": 0}
+    app.call("downloads.add", {"entries": first["entries"]})
+    items = finish(app)
+    assert [i["state"] for i in items] == ["done"] * 3, items
+    assert all(os.path.isfile(i["path"]) for i in items) and len(names(app)) == 3
+
+    # rename one, relabel the other two so nothing in the name helps
+    for i, f in enumerate(names(app)):
+        os.rename(app.work / f, app.work / f"holiday {i + 1}.mp4")
+    site.lists["mix"].append("ddd4")
+    site.hits.clear()
+    again = look(app, url)
+    assert states(again) == {"aaa1": "have", "bbb2": "have", "ccc3": "have", "ddd4": "new"}
+
+    # a plain link does the same by itself
+    app.call("downloads.clear_done")
+    app.call("downloads.add", {"entries": [url]})
+    items = finish(app)
+    assert [i["state"] for i in items] == ["done", "done"], items
+    assert items[0]["text"] == "1 new, 3 already here"
+    assert items[1]["group"] == items[0]["id"]
+    assert site.fetched() == ["ddd4"]
+    assert names(app) == ["Fourth song [ddd4].mp4", "holiday 1.mp4", "holiday 2.mp4", "holiday 3.mp4"]
+
+
+def test_unclear_ones_are_left_for_the_person(app, site):
+    site.no_sizes = True
+    shutil.copy(site.media / "ccc3-360.mp4", app.work / "x.mp4")
+    app.call("downloads.add", {"entries": [site.url + "/list/mix"]})
+    items = finish(app)
+    assert items[0]["counts"] == {"new": 2, "have": 0, "probably": 1}
+    assert [e["id"] for e in items[0]["probably"]] == ["ccc3"]
+    assert site.fetched() == ["aaa1", "bbb2"]
+
+
+def test_one_video_is_not_fetched_twice(app, site):
+    v = site.url + "/watch/aaa1"
+    a = app.call("downloads.add", {"entries": [v, v, site.url + "/list/mix"]})
+    assert len(a) == 2
+    items = finish(app)
+    assert all(i["state"] == "done" for i in items), items
+    assert len([n for n in names(app) if "aaa1" in n]) == 1
+    # asked for again on purpose: a second copy, and the first is left alone
+    e = look(app, v)["entries"][0]
+    assert e["state"] == "have"
+    app.call("downloads.add", {"entries": [e]})
+    finish(app)
+    assert len([n for n in names(app) if "aaa1" in n]) == 2
+
+
+def test_pause_resume_stop_and_order(app, site):
+    site.slow = 0.05
+    app.settings.set("parallel", 1)
+    ids = [i["id"] for i in app.call("downloads.add", {"entries": [
+        site.url + "/watch/ddd4", site.url + "/watch/ccc3", site.url + "/watch/aaa1"]})]
+    app.call("downloads.reorder", {"ids": [ids[0], ids[2], ids[1]]})
+    app.call("downloads.start")
+    until(app, lambda x: x[0]["state"] == "running" and (x[0]["percent"] or 0) > 5)
+    app.call("downloads.pause", {"ids": [ids[0]]})
+    items = until(app, lambda x: x[0]["state"] == "paused" and x[1]["state"] == "running")
+    assert [i["id"] for i in items] == [ids[0], ids[2], ids[1]]
+    app.call("downloads.stop")
+    until(app, lambda x: all(i["state"] in ("waiting", "paused") for i in x))
+    assert not app.call("downloads.queue")["running"]
+    site.slow = 0
+    app.call("downloads.resume", {"ids": [ids[0]]})
+    items = finish(app)
+    assert [i["state"] for i in items] == ["done"] * 3, items
+    assert len(names(app)) == 3         # no leftovers
+
+
+def test_reasons(app, site):
+    site.errors = {"aaa1": "This video is DRM protected",
+                   "bbb2": "This video is only available for registered users. Use --cookies",
+                   "ccc3": "This video is private"}
+    links = [f"{site.url}/watch/{v}" for v in ("aaa1", "bbb2", "ccc3")] + [site.url + "/page/x"]
+    app.call("downloads.add", {"entries": links})
+    items = finish(app)
+    assert [i["error"]["code"] for i in items] == ["copy_protected", "sign_in", "private", "unsupported"]
+    assert [i["error"]["action"] for i in items] == [None, "sign_in", "sign_in", "open_page"]
+    site.errors = {}
+    app.call("downloads.retry", {"ids": [items[1]["id"]]})
+    assert finish(app)[1]["state"] == "done"
+
+
+def test_a_site_that_only_lets_browsers_in(app, site):
+    if "curl_cffi" not in subprocess.run(["yt-dlp", "--list-impersonate-targets"],
+                                         capture_output=True, text=True).stdout:
+        pytest.skip("this yt-dlp can't look like a browser")
+    app.call("downloads.add", {"entries": [site.url + "/browser/ccc3-360.mp4"]})
+    item = finish(app)[0]
+    assert item["state"] == "done" and item["method"] == "browser look", item
+
+
+def test_second_downloader(app, site):
+    from ovm.downloads import sites as s
+    app.downloads.sites._works["127.0.0.1"] = s.SECOND
+    app.call("downloads.add", {"entries": [site.url + "/file/ccc3-360.mp4"]})
+    item = finish(app)[0]
+    assert item["state"] == "done" and item["method"] == "second downloader", item
+    assert os.path.getsize(item["path"]) == os.path.getsize(site.media / "ccc3-360.mp4")
+
+
+def length(path):
+    from ovm.core.media import duration
+    return duration(path)
+
+
+def test_parts_sound_folders_and_quality(app, site):
+    v = site.url + "/watch/ddd4"
+    q = result(app.call("downloads.formats", {"url": v}))
+    assert [f["label"] for f in q["formats"]] == ["360p", "180p"]
+    assert q["formats"][1]["size"] == sum(os.path.getsize(site.media / f"ddd4-{x}")
+                                          for x in ("180.mp4", "a.m4a"))
+    assert q["subtitles"] == [{"lang": "en", "name": "en"}]
+
+    def get(**options):
+        app.call("downloads.clear_done")
+        app.call("downloads.add", {"entries": [v], "options": options})
+        item = finish(app)[0]
+        assert item["state"] == "done", item
+        return item["path"]
+    part = get(start=3, end=7.5)
+    assert abs(length(part) - 4.5) < 0.3 and "(0m03s-0m07s)" in part
+    assert look(app, v)["entries"][0]["state"] == "new"     # a part isn't the video
+    small = get(format_id=q["formats"][1]["id"], own_folder=True, subtitles=["en"])
+    assert os.path.basename(os.path.dirname(small)) == "Some_ channel"
+    streams = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,height",
+                              "-of", "csv=p=0", small], capture_output=True, text=True).stdout
+    assert "180" in streams and "subtitle" in streams
+    assert get(preset="mp3").endswith(".mp3")
+    assert length(get(preset="m4a", split_chapters=True)) > 11
+    assert any("Intro" in n for n in names(app))
+
+
+def test_live_recording_can_be_finished(app, site, tmp_path):
+    site.live = tmp_path / "live"
+    site.live.mkdir()
+    src = subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25",
+         "-f", "lavfi", "-i", "sine", "-c:v", "libx264", "-preset", "ultrafast", "-g", "25",
+         "-c:a", "aac", "-f", "hls", "-hls_time", "1", "-hls_list_size", "5",
+         str(site.live / "x.m3u8")])
+    try:
+        end = time.time() + 20
+        while not (site.live / "x2.ts").exists() and time.time() < end:
+            time.sleep(0.1)
+        found = look(app, site.url + "/live/x.m3u8")
+        assert found["kind"] == "live"
+        app.call("downloads.add", {"entries": found["entries"]})
+        app.call("downloads.start")
+        until(app, lambda x: x[0]["can_finish"] and x[0]["text"] == "Recording")
+        time.sleep(8)
+        app.call("downloads.finish", {"ids": [app.call("downloads.queue")["items"][0]["id"]]})
+        item = until(app, lambda x: x[0]["state"] in ("done", "failed"))[0]
+    finally:
+        src.kill()
+    assert item["state"] == "done", item
+    assert length(item["path"]) > 3
+    assert names(app) == [os.path.basename(item["path"])]
+
+
+def test_a_video_caught_on_a_page(app, site):
+    page = site.url + "/page/x"
+    app.call("downloads.add", {"entries": [page]})
+    assert finish(app)[0]["error"]["action"] == "open_page"
+    app.downloads.caught(page, site.url + "/file/ccc3-360.mp4", "100% great: clip")
+    item = finish(app)[0]
+    assert item["state"] == "done", item
+    assert names(app) == ["100% great_ clip.mp4"]
+
+
+def test_nothing_is_written_about_the_downloads(app, site, tmp_path):
+    app.call("downloads.add", {"entries": [site.url + "/watch/aaa1"]})
+    finish(app)
+    temp = app.downloads.sites._temp
+    app.close()
+    assert not os.path.exists(temp)
+    left = [f for d, _, fs in os.walk(tmp_path / "data") for f in fs]
+    assert left == [] and names(app) == ["First： song？ [aaa1].mp4"]

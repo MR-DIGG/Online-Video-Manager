@@ -30,12 +30,14 @@ def demo_downloads(app):
                  "state": "new" if i < 12 else "probably" if i < 15 else "have"} for i in range(n)]
 
     @app.api("downloads.look")
-    def look(url, folder):
+    def look(url, folder, sign_in=None):
         def work(job):
             job.progress(None, "Reading the list")
             time.sleep(0.3)
-            if "bad" in url:
-                raise UserError("This site needs you to sign in.", "sign_in", "HTTP Error 403")
+            if "bad" in url and not sign_in:
+                e = UserError("The site needs you to sign in for this video.", "sign_in", "HTTP Error 403")
+                e.to_dict = lambda: {"code": e.code, "message": e.message, "detail": e.detail, "action": "sign_in"}
+                raise e
             e = entries(155) if "list" in url else entries(1)
             return {"kind": "playlist" if "list" in url else "video", "title": "Road Trip Mix",
                     "url": url, "entries": e, "counts": {}}
@@ -46,7 +48,11 @@ def demo_downloads(app):
         return app.jobs.start("s", "Searching", lambda job: {
             "kind": "search", "title": f"Results for “{query}”", "url": None, "entries": entries(20)})
 
-    app.api("downloads.presets")(lambda: [{"id": "best", "label": "Best quality, mp4"}, {"id": "720", "label": "720p, smaller"}])
+    app.api("downloads.presets")(lambda: [{"id": "best", "label": "Best quality (mp4)", "kind": "video"}, {"id": "720", "label": "Up to 720p", "kind": "video"},
+                                         {"id": "mp3", "label": "Sound only (mp3)", "kind": "audio"}])
+    app.api("downloads.formats")(lambda url, sign_in=None: app.jobs.start("f", "Qualities", lambda job: {
+        "formats": [{"id": str(h), "label": f"{h}p", "height": h, "ext": "mp4", "size": h * 400000} for h in (2160, 1440, 1080, 720, 480)],
+        "subtitles": [{"lang": "en", "name": "English"}, {"lang": "es", "name": "Spanish"}]}))
     app.api("downloads.tools")(lambda: [{"id": "ytdlp", "name": "yt-dlp", "version": "2026.12.12", "why": "Downloads videos"},
                                         {"id": "deno", "name": "Deno", "version": None, "why": "Needed for YouTube"}])
     app.api("downloads.update_tools")(lambda: app.jobs.start("t", "Tools", lambda job: time.sleep(0.5)))
@@ -59,6 +65,7 @@ def demo_downloads(app):
     def add(entries, options):
         with lock:
             for e in entries:
+                e = {"title": e, "url": e} if isinstance(e, str) else e
                 state["n"] += 1
                 items.append({"id": state["n"], "url": e["url"], "title": e["title"], "thumb": None, "state": "waiting",
                               "percent": None, "speed": None, "eta": None, "size": None, "text": "", "error": None, "path": None})
