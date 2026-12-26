@@ -1,4 +1,6 @@
 import os
+import re
+import shlex
 import subprocess
 import sys
 import time
@@ -9,7 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from ovm.downloader import (DL_RE, ActiveDownloads, canonical_url,  # noqa: E402
                             kill_tree, known_entry, parse_lookup, preset_exts,
-                            rate_to_bytes, saved_ids)
+                            rate_to_bytes, saved_ids, skip_options)
 from ovm.dupes import find_dupe_groups, phash_match, video_id  # noqa: E402
 from ovm.player.server import MediaServer  # noqa: E402
 
@@ -141,3 +143,13 @@ def test_kill_tree_ends_children():
     proc.stdout.read()          # returns only once nothing holds the pipe
     proc.wait()
     assert time.time() - start < 20
+
+
+def test_skip_options_survive_yt_dlps_parsing():
+    ids = ["-dQw4w9W_cQ", "a&b", "a.b|c", "42"]
+    (flag, rule) = shlex.split(skip_options(ids), comments=True)
+    assert flag == "--match-filters"
+    pattern = rule.replace("\\&", "&").split("'")[1]
+    assert all(re.search(pattern, i) for i in ids)
+    assert not any(re.search(pattern, i) for i in ("142", "aXb", "c", "axb|c"))
+    assert skip_options(["it's"]) == ""

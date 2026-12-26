@@ -6,7 +6,6 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
 import threading
 import queue as thread_queue
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -22,8 +21,8 @@ from .util import (IS_WINDOWS, SUBPROC_FLAGS, Settings, human_size, open_path,
                    resource_path, self_command)
 from .downloader import (DL_RE, FORMAT_PRESETS, ActiveDownloads, build_cmd,
                          canonical_url, kill_tree, known_entry, lookup_cmd,
-                         parse_lookup, preset_exts, rate_to_bytes, update_ytdlp,
-                         ytdlp_cmd, ytdlp_version)
+                         parse_lookup, preset_exts, rate_to_bytes, skip_options,
+                         update_ytdlp, ytdlp_cmd, ytdlp_version)
 from .dupes import (CACHE_FILE, CACHE_MAX_ENTRIES, LEGACY_CACHE_FILE, MEDIA_EXTS,
                     SCAN_WORKERS, cache_key, find_dupe_groups, frame_hashes,
                     probe_media, send_to_trash)
@@ -69,6 +68,7 @@ class MainWindow(tk.Tk):
         self.updating = False
         self.job_speeds = {}         # iid -> bytes/s of currently running jobs
         self.media_cache = self._load_cache()  # "path|size|mtime" -> media info
+        self.cache_folder = None     # last scanned folder: the only one saved
         self.cache_lock = threading.Lock()     # guards cache file writes
         self.scan_token = 0          # invalidates stale dupe scans
         self.ui_queue = thread_queue.Queue()
@@ -531,6 +531,8 @@ class MainWindow(tk.Tk):
             return {}
 
     def _save_cache(self):
+        """Save the scan results of the last scanned folder, and only those;
+        other folders are remembered just until the app closes."""
         try:
             with self.cache_lock:
                 cache = self.media_cache
@@ -539,7 +541,8 @@ class MainWindow(tk.Tk):
                     cache = dict(list(cache.items())[-CACHE_MAX_ENTRIES:])
                     self.media_cache = cache
                 tmp = CACHE_FILE + ".tmp"
-                out = dict(cache)
+                out = {k: v for k, v in list(cache.items())
+                       if os.path.dirname(k.rsplit("|", 2)[0]) == self.cache_folder}
                 out["_ignored"] = [list(t) for t in self.ignored_pairs]
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(out, f)
@@ -609,6 +612,7 @@ class MainWindow(tk.Tk):
                 else:
                     probe_jobs.append(name)
             if files:
+                self.cache_folder = os.path.dirname(files[0][1])
                 pruned = self._prune_cache(os.path.dirname(files[0][1]),
                                            set(keys.values()))
                 if pruned:
@@ -742,23 +746,13 @@ class MainWindow(tk.Tk):
             self._log_line("✂ delete cancelled", "sys")
             return
         removed = 0
-        log_lines = []
         for v, kept in victims:
             try:
                 send_to_trash(os.path.join(d, v))
                 removed += 1
-                stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                log_lines.append(f"{stamp}  DELETED: {v}  (kept: {kept})")
-                self._log_line(f"✂ trashed {v}", "ok")
+                self._log_line(f"✂ trashed {v}  (kept: {kept})", "ok")
             except OSError as exc:
                 self._log_line(f"✗ couldn't delete {v}: {exc}", "err")
-        if log_lines:
-            try:
-                with open(os.path.join(d, "ovm_deleted.log"), "a",
-                          encoding="utf-8") as f:
-                    f.write("\n".join(log_lines) + "\n")
-            except OSError:
-                pass
         self._log_line(f"✂ {removed} dupe(s) → {where} — rescanning", "mag")
         self._refresh_files()   # leftover triples get re-paired here
 
@@ -1052,7 +1046,7 @@ class MainWindow(tk.Tk):
             self.ui_queue.put(("job_status", (job["iid"], "running", "▸ running")))
             self.ui_queue.put(("status", f"▸ {active} active — {job['url'][:60]}"))
             self.ui_queue.put(("log", (f"▸ START {job['url']}", "hot")))
-            proc = skip_file = None
+            proc = None
             try:
                 base = self._ytdlp_cmd() or ["yt-dlp"]
                 folder = self.workdir.get()
@@ -1074,12 +1068,18 @@ class MainWindow(tk.Tk):
                         job["iid"], "done",
                         "↷ duplicate" if elsewhere else "✓ have it")))
                     continue
-                fd, skip_file = tempfile.mkstemp(prefix="ovm_skip_", suffix=".txt")
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.writelines(f"{site} {vid}\n" for site, vid in skip)
+                options = skip_options([vid for _, vid in skip])
                 cmd = build_cmd(base, preset, folder, playlists,
-                                self.embed_thumb.get(), job["url"], skip_file)
-                proc = self._start_proc(job["iid"], cmd, stderr=subprocess.STDOUT)
+                                self.embed_thumb.get(), job["url"], bool(options))
+                proc = self._start_proc(job["iid"], cmd, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.PIPE if options
+                                        else subprocess.DEVNULL)
+                if options:
+                    try:
+                        with proc.stdin:
+                            proc.stdin.write(options)
+                    except OSError:
+                        pass        # it ended early; the exit code says why
                 for line in proc.stdout:
                     line = line.rstrip()
                     if not line:
@@ -1126,11 +1126,6 @@ class MainWindow(tk.Tk):
                 with self.procs_lock:
                     self.procs.pop(job["iid"], None)
                 self.active.release(job["iid"])
-                if skip_file:
-                    try:
-                        os.remove(skip_file)
-                    except OSError:
-                        pass
             self.ui_queue.put(("refresh_files", None))
 
     def _stop(self):

@@ -230,8 +230,17 @@ def ytdlp_version(cmd):
     return r.stdout.strip()
 
 
+def skip_options(ids):
+    """yt-dlp options (for its stdin) that leave out the given video ids.
+    Handed over this way so there is no list to save, and no limit on length."""
+    safe = [re.escape(i) for i in ids if re.fullmatch(r"[!-~]+", i) and not set(i) & set("'\"")]
+    if not safe:
+        return ""
+    return f"""--match-filters "id !~= '^(?:{'|'.join(safe)})$'"\n""".replace("\\", "\\\\")
+
+
 def build_cmd(base, preset, workdir, playlists, embed_thumb, url,
-              skip_file=None):
+              skip=False):
     cmd = list(base)
     cmd += FORMAT_PRESETS[preset]
     cmd += ["--newline", "--no-colors", "--encoding", "utf-8",
@@ -247,9 +256,8 @@ def build_cmd(base, preset, workdir, playlists, embed_thumb, url,
         cmd.append("--no-playlist")
     if embed_thumb:
         cmd.append("--embed-thumbnail")
-    if skip_file:
-        # videos listed here are skipped; yt-dlp also adds each one it finishes
-        cmd += ["--download-archive", skip_file]
+    if skip:
+        cmd += ["--config-locations", "-"]      # read skip_options from stdin
     cmd.append(url)
     return cmd
 
