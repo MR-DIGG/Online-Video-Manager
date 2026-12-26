@@ -6,6 +6,7 @@ import os
 import pytest
 from test_downloads_site import PLUGINS, app, finish, look, media, names, site  # noqa: F401
 
+from ovm.downloads.options import Options
 from ovm.downloads.sites import Sites
 
 
@@ -95,3 +96,15 @@ def test_every_video_of_a_second_downloader_post_is_kept(app, site, monkeypatch,
         assert items[-1]["state"] == "done" and len(names(app)) == 3, (items, names(app))
         assert len(landed) == 3
     assert items[-1]["text"] == "Already here"
+
+
+def test_a_list_that_looked_like_a_video_takes_nothing_yet(app, site, monkeypatch):  # noqa: F811
+    """Stopping yt-dlp takes a moment on Windows, so it mustn't have begun."""
+    from ovm.downloads import sites
+    kill = sites.kill_tree
+    monkeypatch.setattr(sites, "kill_tree", lambda p: (p.poll() is None and p.communicate(), kill(p)))
+    s = app.downloads.sites
+    with pytest.raises(sites.Several):
+        s.download({"url": site.url + "/list/mix"}, Options.make({}, None, str(app.work)),
+                   str(app.work), sites.Control(), lambda **k: None)
+    assert names(app) == [] and site.fetched() == []

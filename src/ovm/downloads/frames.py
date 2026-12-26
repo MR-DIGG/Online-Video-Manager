@@ -5,12 +5,15 @@ changes the file, but every frame inside keeps its exact bytes. An mp4 lists
 the size of each frame in its header, so a stretch of frame sizes is a
 fingerprint that costs one small read and no decoding."""
 
+import collections
 import struct
 from array import array
 
 RUN = 6             # frames after a keyframe that make up one key
 VARIED = 4          # different sizes a key needs, or it's a still picture
 CONFIRM = 12        # frames in a row that have to agree
+EDGE = 5            # frames that may be missing at either end of a whole video
+TRIED = 20          # files compared in full per stretch
 MAX_HEADER = 64 << 20
 
 
@@ -199,35 +202,42 @@ class Index:
                 self.unreadable += 1
                 continue
             for _, key in keys(*got):
-                old = self.found.get(key)
-                if old is None:
-                    self.found[key] = n
-                elif old != n and (not isinstance(old, tuple) or n not in old):
-                    self.found[key] = (old if isinstance(old, tuple) else (old,)) + (n,)
+                files = self.found.setdefault(key, [])
+                if not files or files[-1] != n:
+                    files.append(n)
 
-    def look(self, sizes, starts=()):
-        """Paths of the files that contain this stretch, all of it."""
+    def look(self, sizes, starts=(), whole=False):
+        """Paths of the files that contain this stretch, all of it. With
+        whole=True the stretch is a complete video, and the file has to hold
+        that and nothing else: many videos share an intro."""
         sizes = array("I", sizes)
-        out = []
-        for i, key in list(keys(sizes, starts or (range(len(sizes)) if self.track == "vide" else ()))):
-            hit = self.found.get(key)
-            if hit is None:
-                continue
-            for n in hit if isinstance(hit, tuple) else (hit,):
-                if self.paths[n] not in out and self._holds(self.paths[n], sizes, i):
-                    out.append(self.paths[n])
-            if out:
-                break
-        return out
+        anywhere = range(len(sizes)) if self.track == "vide" else ()
+        first, hits = {}, collections.Counter()
+        for i, key in keys(sizes, starts or anywhere):
+            for n in self.found.get(key, ()):
+                first.setdefault(n, i)
+                hits[n] += 1
+        # the right file has nearly every key, one with the same intro only some
+        return [self.paths[n] for n, _ in hits.most_common(TRIED)
+                if self._holds(self.paths[n], sizes, first[n], whole)]
 
-    def _holds(self, path, sizes, i):
+    def _holds(self, path, sizes, i, whole):
         got = frame_sizes(path, self.track)
         if not got:
             return False
-        have, part = got[0], tuple(sizes[i + 1:i + 1 + RUN])
-        first, last = i + 1, min(len(sizes), i + 1 + 200)
-        if last - first < CONFIRM:
-            return False
-        wanted = sizes[first:last]
-        return any(have[k + 1:k + 1 + len(wanted)] == wanted for k in (got[1] or range(len(have)))
-                   if have[k + 1:k + 2] == wanted[:1] and tuple(have[k + 1:k + 1 + RUN]) == part)
+        have, starts = got
+        part = sizes[i + 1:i + 1 + RUN]
+        loose = set(starts)     # keyframes may gain or lose a copy of the settings
+        for k in starts or range(len(have)):
+            if have[k + 1:k + 1 + RUN] != part:
+                continue
+            a, b = max(0, i - k), min(len(sizes), i - k + len(have))    # what overlaps
+            if b - a < CONFIRM or max(a, len(sizes) - b) > (EDGE if whole else 0):
+                continue
+            if whole and max(k - i, len(have) - (b + k - i)) > EDGE:
+                continue
+            at = a + k - i
+            if have[at:at + b - a] == sizes[a:b] or all(
+                    have[at + n] == sizes[a + n] or at + n in loose for n in range(b - a)):
+                return True
+        return False
