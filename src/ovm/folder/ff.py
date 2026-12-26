@@ -6,7 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from ..core import UserError
-from ..core.media import find_tool
+from ..core.media import find_tool, kill_tree
 from ..util import SUBPROC_FLAGS
 
 
@@ -34,7 +34,7 @@ class Runner:
         with self._lock:
             self._stopped = True
             for p in self._procs:
-                p.kill()
+                kill_tree(p)
 
     def start(self, args, **kw):
         cmd = [self.exe, "-hide_banner", "-nostats", "-v", "error", *args]
@@ -60,7 +60,7 @@ class Runner:
             out, _ = p.communicate(timeout=timeout)
             return out if p.returncode == 0 else b""
         except subprocess.TimeoutExpired:
-            p.kill()
+            kill_tree(p)
             p.communicate()
             return b""
         finally:

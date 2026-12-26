@@ -6,6 +6,7 @@ import subprocess
 import threading
 
 from ..core import UserError
+from ..core.media import kill_tree
 from .change import free_path
 from .ff import Runner, reporter
 from .files import probe, read_info
@@ -115,7 +116,7 @@ class Work:
                     self.say(100 * (self.at + share) / self.count, text)
             p.wait()
         except BaseException:
-            p.kill()
+            kill_tree(p)
             p.wait()
             raise
         finally:

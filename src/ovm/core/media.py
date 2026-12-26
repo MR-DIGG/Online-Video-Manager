@@ -123,3 +123,19 @@ def duration(path):
         except (KeyError, TypeError, ValueError):
             return None
     return d if d > 0 else None
+
+
+def kill_tree(proc):
+    """Stop a program and everything it started. On Windows, some installers
+    (Chocolatey, Scoop) put a small starter program on PATH: ending only that
+    one would leave the real ffmpeg running and holding its files."""
+    if proc.poll() is not None:
+        return
+    if IS_WINDOWS:
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=15, creationflags=SUBPROC_FLAGS)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if proc.poll() is None:
+        proc.kill()
