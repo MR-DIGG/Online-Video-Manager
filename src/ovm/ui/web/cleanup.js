@@ -53,7 +53,7 @@ Screens.cleanup = (() => {
     remove.hidden = !groups.length; remove.disabled = !v.length; remove.textContent = `Recycle ${plural(v.length, 'extra copy', 'extra copies')}`;
     note.textContent = v.length ? `Frees ${size(bytes)}` : groups.length ? 'Tick the groups to clean up' : '';
   }
-  function start() { if (!out.firstChild) out.append(h('div.empty', {}, h('b', {}, 'Find copies you don\'t need'), 'Files of the same size are compared byte by byte. The rest are matched by exact length first, then a quick look at the picture.')); }
+  function start() { if (!out.firstChild) out.append(h('div.empty', {}, h('b', {}, 'Find copies you don\'t need'), 'Files of the same size are compared byte by byte. The rest are matched by a quick look at the picture.')); }
   function places() {
     where.replaceChildren(...folders.map(f => h('span.b.q', { style: 'cursor:default' }, f, folders.length > 1 && h('button.x', { title: 'Leave out', onclick: () => { folders = folders.filter(x => x !== f); places(); } }, '✕'))),
       btn('Add a folder', guard(async () => { const p = await OVM.call('shell.pick_folder'); if (p && !folders.includes(p)) { folders.push(p); places(); } }), 'q'), h('label.c', {}, deep, 'Subfolders'));
