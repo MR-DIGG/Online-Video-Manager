@@ -27,7 +27,7 @@ def demo_downloads(app):
         return [{"id": f"id{i}", "site": "demo", "url": f"https://example.com/v/{i}",
                  "title": f"{NAMES[i % 8]} {i // 8 + 1}", "duration": 61 + 37 * i, "uploader": "Road films",
                  "thumb": None, "live": False, "path": f"/v/Trip #{i}.mp4" if i >= 12 else None,
-                 "state": "new" if i < 12 else "probably" if i < 15 else "have"} for i in range(n)]
+                 "state": "new" if i < 12 else "check" if n > 200 and i > 40 else "probably" if i < 15 else "have"} for i in range(n)]
 
     @app.api("downloads.look")
     def look(url, folder, sign_in=None):
@@ -38,9 +38,9 @@ def demo_downloads(app):
                 e = UserError("The site needs you to sign in for this video.", "sign_in", "HTTP Error 403")
                 e.to_dict = lambda: {"code": e.code, "message": e.message, "detail": e.detail, "action": "sign_in"}
                 raise e
-            e = entries(155) if "list" in url else entries(1)
-            return {"kind": "playlist" if "list" in url else "video", "title": "Road Trip Mix",
-                    "url": url, "entries": e, "counts": {}}
+            e = entries(400) if "big" in url else entries(155) if "list" in url else entries(1)
+            return {"kind": "playlist" if len(e) > 1 else "video", "title": "Road Trip Mix",
+                    "url": url, "entries": e, "counts": {}, "big": len(e) >= 200}
         return app.jobs.start("downloads.look", "Reading", work)
 
     @app.api("downloads.search")
@@ -56,7 +56,7 @@ def demo_downloads(app):
     app.api("downloads.tools")(lambda: [{"id": "ytdlp", "name": "yt-dlp", "version": "2026.12.12", "why": "Downloads videos"},
                                         {"id": "deno", "name": "Deno", "version": None, "why": "Needed for YouTube"}])
     app.api("downloads.update_tools")(lambda: app.jobs.start("t", "Tools", lambda job: time.sleep(0.5)))
-    snap = app.api("downloads.queue")(lambda: {"items": [dict(i) for i in items], "running": state["running"]})
+    snap = app.api("downloads.queue")(lambda: {"items": [dict(i) for i in items], "running": state["running"], **state.get("news", {})})
 
     def send():
         app.emit("downloads.queue", snap())
@@ -64,6 +64,10 @@ def demo_downloads(app):
     @app.api("downloads.add")
     def add(entries, options):
         with lock:
+            if len(entries) > 200:
+                state["news"] = {"notice": "The site asked for a break. The queue goes on at 21:40.",
+                                 "check": {"done": 1240, "total": 6000, "have": 1050, "new": 190, "unknown": 0,
+                                           "how": "This site gives exact file sizes."}}
             for e in entries:
                 e = {"title": e, "url": e} if isinstance(e, str) else e
                 state["n"] += 1

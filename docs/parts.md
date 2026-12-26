@@ -94,7 +94,7 @@ that need one fail with code `no_window`.
 ### downloads
 
 ```
-Entry  {id, site, url, title, duration, uploader, thumb, live, state: "new"|"have"|"probably", path}
+Entry  {id, site, url, title, duration, uploader, thumb, live, state: "new"|"have"|"probably"|"check", path}
 Item   {id, url, title, thumb, state: "waiting"|"running"|"paused"|"done"|"failed",
         percent, speed, eta, size, text, error: {code,message,detail,action}|null, path,
         group, group_title, can_finish, method}
@@ -102,17 +102,19 @@ Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapter
          live_from_start, sign_in: null|"firefox"|<cookies file>, own_folder, limit_rate, embed_thumb}
 ```
 
-- `look(url, folder)` → job `{kind: "video"|"playlist"|"channel"|"live", title, url, entries, counts: {new,have,probably}}`
+- `look(url, folder)` → job `{kind: "video"|"playlist"|"channel"|"live", title, url, entries, counts: {new,have,probably,check}, gone, big}`.
+  `check`: names settle nothing, so files are compared before downloading. `big`: show the list first
 - `search(query, limit=20, folder)` → job, same shape, kind `"search"`
 - `formats(url)` → job `{formats: [{id,label,height,ext,size}], subtitles: [{lang,name}]}`
 - `add(entries, options)` → Items. `entries` are Entry objects or plain links.
-- `queue()` → `{items, running}`; `start()`, `stop()`, `pause(ids)`, `resume(ids)`,
+- `queue()` → `{items, running, notice, check}`: `notice` is a sentence or null (why it stopped or waits),
+  `check` is null or `{done, total, have, new, unknown, how, text?}`; `start()`, `stop()`, `pause(ids)`, `resume(ids)`,
   `retry(ids, options?)`, `remove(ids)`, `reorder(ids)`, `clear_done()`,
   `finish(ids)` (stop a live recording and keep it)
 - `presets()` → `[{id,label,kind}]`, kind is video or audio
 - `tools()` → `[{id,name,version,why}]`; `update_tools()` → job, result
   `{tools, problems: [{id,message,detail}]}`
-- Events: `downloads.item` (Item), `downloads.queue` (same as `queue()`)
+- Events: `downloads.item` (Item), `downloads.queue` (same as `queue()`), `downloads.check` (`check` or null)
 - `error.action`: `"sign_in"`, `"update_tools"`, `"open_page"`, `"retry"` or null
 - A playlist link given to `add` becomes a finished Item with `counts` and
   `probably` (Entries to offer); its new videos follow with `group` = its id
