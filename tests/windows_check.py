@@ -1,0 +1,179 @@
+"""Use the built exe like a person would, on Windows, with real videos:
+
+    python tests/windows_check.py dist/OnlineVideoManager.exe OUT_FOLDER
+
+It clicks through the app's own windows over the web view's debugging port and
+leaves pictures of them in OUT_FOLDER. The build runs it on every change.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+from playwright.sync_api import sync_playwright
+
+PORT = 9333
+PLAYING = """() => [...document.querySelectorAll('video')]
+    .filter(v => v.offsetWidth && !v.paused && v.currentTime > 0 && v.readyState > 2).length"""
+failed = []
+
+
+def check(name, ok, note=""):
+    print("ok  " if ok else "FAIL", name, note, flush=True)
+    if not ok:
+        failed.append(name)
+
+
+def wait(test, seconds=20):
+    end = time.time() + seconds
+    while time.time() < end:
+        got = test()
+        if got:
+            return got
+        time.sleep(0.2)
+    return test()
+
+
+def make_videos(folder):
+    os.makedirs(folder)
+    for i in range(12):
+        subprocess.run(["ffmpeg", "-v", "error", "-y",
+                        "-f", "lavfi", "-i", f"testsrc2=s=1280x720:r=30:d={12 + i}",
+                        "-f", "lavfi", "-i", f"sine=f={250 + 40 * i}:d={12 + i}",
+                        "-vf", f"hue=h={i * 30}", "-c:v", "libx264", "-preset", "ultrafast",
+                        "-c:a", "aac", "-movflags", "+faststart",
+                        os.path.join(folder, f"Clip {i + 1:02}.mp4")], check=True)
+    shutil.copy(os.path.join(folder, "Clip 03.mp4"), os.path.join(folder, "Copy of three.mp4"))
+
+
+def use(p, folder, data, out):
+    browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{PORT}")
+    pages = browser.contexts[0].pages
+    page = next(x for x in pages if "/ui/" in x.url)
+    page.set_default_timeout(20000)
+    page.wait_for_selector("body[data-ready]")
+    shot = lambda name, on=page: on.screenshot(path=os.path.join(out, name + ".png"))  # noqa: E731
+    call = lambda name, args={}: page.evaluate(                                         # noqa: E731
+        "([n, a]) => OVM.call(n, a)", [name, args])
+
+    check("old scan cache is gone", not os.path.exists(os.path.join(data, "scan_cache.json")))
+
+    page.click("nav >> text=Settings")
+    page.click("#settings >> text=Update tools")
+    page.wait_for_selector(".toast", timeout=180000)
+    check("helper programs install", all(t["version"] for t in call("downloads.tools")),
+          page.locator(".toast").first.inner_text())
+    shot("settings")
+    page.locator(".toast .x").first.click()
+
+    page.click("nav >> text=Folder")
+    page.wait_for_selector(".f")
+    check("pictures of the files", wait(lambda: page.evaluate(
+        "() => { const i = [...document.querySelectorAll('.f img')];"
+        " return i.length > 9 && i.slice(0, 6).every(x => x.naturalWidth) }")))
+    shot("folder")
+    page.locator(".f", has_text="Clip 01").click()
+    page.click("#folder .foot >> text=Rename")
+    page.wait_for_selector("dialog td")
+    page.click("dialog .go")
+    check("rename", bool(wait(lambda: not os.path.exists(os.path.join(folder, "Clip 01.mp4")))))
+    page.click("text=Undo rename")
+    check("undo rename", bool(wait(lambda: os.path.exists(os.path.join(folder, "Clip 01.mp4")))))
+
+    page.click("nav >> text=Clean up")
+    page.click("#cleanup .foot .go")
+    page.wait_for_selector(".pair", timeout=60000)
+    check("only the real copy is found", page.locator(".pair").count() == 1)
+    shot("cleanup")
+    page.click("#cleanup .foot .bad")
+    page.click("dialog .bad")
+    left = lambda: [n for n in os.listdir(folder) if n in ("Clip 03.mp4", "Copy of three.mp4")]  # noqa: E731
+    check("the copy goes to the Recycle Bin", bool(wait(lambda: len(left()) == 1)), str(left()))
+
+    page.click("nav >> text=Multiplay")
+    wall = wait(lambda: next((f for f in page.frames if "/multiplay/" in f.url), None))
+    wall.wait_for_selector("#start")
+    n = wait(lambda: wall.evaluate(PLAYING) > 2 and wall.evaluate(PLAYING))
+    check("collage plays", bool(n), f"{n} playing")
+    shot("multiplay")
+    wall.click("#panel >> text=Grid")
+    n = wait(lambda: wall.evaluate(PLAYING) >= 4 and wall.evaluate(PLAYING))
+    time.sleep(3)
+    check("grid plays", wall.evaluate(PLAYING) >= 4, f"{wall.evaluate(PLAYING)} playing")
+    shot("multiplay-grid")
+    began = time.time()
+    call("shell.info")
+    check("the app answers while videos play", time.time() - began < 2, f"{time.time() - began:.2f} s")
+    print("     recording formats:", wall.evaluate(
+        "() => ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/webm;codecs=vp9,opus']"
+        ".filter(t => MediaRecorder.isTypeSupported(t))"), flush=True)
+
+    full = "() => innerWidth === screen.width && innerHeight === screen.height"
+    before = page.evaluate("() => [innerWidth, innerHeight]")
+    wall.click("#full")
+    check("fullscreen fills the screen", bool(wait(lambda: page.evaluate(full), 6)),
+          str(page.evaluate("() => [innerWidth, innerHeight, screen.width, screen.height]")))
+    check("the menu is hidden", not page.locator("nav").is_visible())
+    shot("fullscreen")
+    wall.press("body", "Escape")
+    check("escape goes back", bool(wait(lambda: page.locator("nav").is_visible()
+          and page.evaluate("() => [innerWidth, innerHeight]") == before, 6)),
+          str(page.evaluate("() => [innerWidth, innerHeight]")))
+
+    wall.click("#screens")
+    wall.click("#menu >> text=Open a wall on screen 1")
+    extra = wait(lambda: next((x for x in browser.contexts[0].pages if "hand=" in x.url), None))
+    check("another wall opens", bool(extra))
+    if extra:
+        n = wait(lambda: extra.evaluate(PLAYING) > 1 and extra.evaluate(PLAYING))
+        check("the other wall plays", bool(n), f"{n} playing")
+        extra.keyboard.press("Escape")
+        check("escape closes it", bool(wait(lambda: extra.is_closed(), 8)))
+    page.click("nav >> text=Download")
+    check("a hidden wall stops playing", bool(wait(lambda: wall.evaluate(PLAYING) == 0, 5)))
+    page.fill("#download textarea", "http://127.0.0.1:9/nothing.mp4")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("text=The connection failed", timeout=90000)
+    check("a dead link is explained", True)
+    shot("download")
+
+
+def main(exe, out):
+    os.makedirs(out, exist_ok=True)
+    data = os.path.join(os.environ["LOCALAPPDATA"], "OnlineVideoManager")
+    if os.path.exists(os.path.join(data, "settings.json")):
+        sys.exit("This would change the settings of the app on this PC. It is meant for the build.")
+    os.makedirs(data, exist_ok=True)
+    folder = os.path.join(os.environ.get("RUNNER_TEMP") or out, "check videos")
+    make_videos(folder)
+    with open(os.path.join(data, "settings.json"), "w", encoding="utf-8") as f:
+        json.dump({"workdir": folder, "geometry": "1000x700"}, f)
+    with open(os.path.join(data, "scan_cache.json"), "w", encoding="utf-8") as f:
+        f.write("{}")
+    env = dict(os.environ, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f"--remote-debugging-port={PORT}")
+    app = subprocess.Popen([exe], env=env)
+    try:
+        import urllib.request
+
+        def up():
+            try:
+                return b"/ui/" in urllib.request.urlopen(f"http://127.0.0.1:{PORT}/json", timeout=2).read()
+            except OSError:
+                return False
+        if not wait(up, 60):
+            sys.exit("the app's window never opened")
+        with sync_playwright() as p:
+            use(p, folder, data, out)
+    finally:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(app.pid)], capture_output=True)
+    saved = sorted(os.listdir(data))
+    check("only settings and helper programs are saved", set(saved) <= {"settings.json", "bin"}, str(saved))
+    print(f"{len(failed)} failed" if failed else "all good", flush=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(*map(os.path.abspath, sys.argv[1:3])))
