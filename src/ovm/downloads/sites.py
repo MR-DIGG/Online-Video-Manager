@@ -1,0 +1,602 @@
+"""Talk to the sites through the helper programs: list what a link holds, and
+download one video. When one method fails the next is tried:
+
+    plain     yt-dlp
+    browser   yt-dlp, making the connection look like a normal browser's
+    sign_in   yt-dlp with the person's sign-in, only if they chose that
+    second    gallery-dl, which knows other sites
+
+Nothing here gets around copy protection: that ends the attempt at once.
+"""
+
+import collections
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from urllib.parse import parse_qs, urlparse
+
+from ..core import Cancelled, UserError
+from ..core.media import VIDEO_EXTS, find_tool
+from ..util import SUBPROC_FLAGS
+from . import tools
+from .failures import FINAL, NEEDS_SIGN_IN, Failure, explain
+from .options import VIDEO, download_args, sign_in_args
+from .proc import kill_tree, start
+
+PLAIN, BROWSER, SIGN_IN, SECOND = "plain", "browser", "sign_in", "second"
+METHOD_NAMES = {PLAIN: "", BROWSER: "browser look", SIGN_IN: "your sign-in",
+                SECOND: "second downloader"}
+INFO_LIFE = 20 * 60         # addresses in a video's details run out after a while
+INFO_KEEP = 40              # details are big, so only the latest are held
+GONE = {"[private video]", "[deleted video]", "[unavailable video]"}
+PROGRESS = ("download:OVMP|%(progress.status)s|%(progress.downloaded_bytes)s|"
+            "%(progress.total_bytes,progress.total_bytes_estimate)s|"
+            "%(progress.speed)s|%(progress.eta)s|%(info.format_id)s")
+STEPS = (("[Merger]", "Joining picture and sound"), ("[ExtractAudio]", "Saving the sound"),
+         ("[VideoConvertor]", "Converting"), ("[EmbedThumbnail]", "Adding the picture"),
+         ("[EmbedSubtitle]", "Adding subtitles"), ("[SplitChapters]", "Splitting into chapters"),
+         ("[ModifyChapters]", "Removing sponsor segments"), ("[Fixup", "Finishing"))
+
+
+class Control:
+    """Lets another thread stop whatever is running for one item or job."""
+
+    def __init__(self, cancelled=None):
+        self._outer = cancelled or (lambda: False)
+        self._procs = set()
+        self._lock = threading.Lock()
+        self.stopped = False
+
+    @property
+    def cancelled(self):
+        return self.stopped or self._outer()
+
+    def check(self):
+        if self.cancelled:
+            raise Cancelled()
+
+    def add(self, proc):
+        with self._lock:
+            self._procs.add(proc)
+        if self.cancelled:
+            kill_tree(proc)
+
+    def drop(self, proc):
+        with self._lock:
+            self._procs.discard(proc)
+
+    def stop(self):
+        self.stopped = True
+        with self._lock:
+            procs = list(self._procs)
+        for p in procs:
+            kill_tree(p)
+
+    def wait(self, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self.check()
+            time.sleep(0.1)
+
+
+def clean_url(url):
+    """One address per video or playlist, so the same thing can't be added
+    twice. A YouTube link copied from inside a playlist stands for the whole
+    playlist, except for YouTube's endless automatic mixes."""
+    url = (url or "").strip()
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return url
+    host = (p.hostname or "").lower()
+    if not re.search(r"(^|\.)(youtube\.com|youtu\.be)$", host):
+        return url
+    qs = parse_qs(p.query)
+    lst = qs.get("list", [""])[0]
+    if host.endswith("youtu.be"):
+        vid = p.path.strip("/").split("/")[0]
+    else:
+        m = re.match(r"/(?:shorts|live|embed)/([\w-]{5,})", p.path)
+        vid = qs.get("v", [""])[0] or (m.group(1) if m else "")
+    if lst and not (vid and lst.startswith("RD")):
+        return f"https://www.youtube.com/playlist?list={lst}"
+    return f"https://www.youtube.com/watch?v={vid}" if vid else url
+
+
+def entry_from(info):
+    """The page's Entry for one line of yt-dlp's JSON."""
+    thumbs = info.get("thumbnails") or []
+    thumb = info.get("thumbnail") or (thumbs[-1].get("url") if thumbs else None)
+    if len(thumbs) > 1 and not info.get("thumbnail"):       # small is enough
+        thumb = next((t["url"] for t in thumbs if (t.get("width") or 0) >= 300), thumb)
+    listed = str(info.get("_type", "")).startswith("url")
+    site = info.get("ie_key") if listed else info.get("extractor_key")
+    return {"id": info.get("id"), "site": (site or "").lower() or None,
+            "url": (info.get("url") if listed else None) or info.get("webpage_url")
+            or info.get("original_url"),
+            "title": info.get("title") or info.get("id"),
+            "duration": info.get("duration"),
+            "uploader": info.get("uploader") or info.get("channel") or info.get("playlist_uploader"),
+            "thumb": thumb, "live": info.get("live_status") == "is_live" or bool(info.get("is_live")),
+            "state": "new", "path": None}
+
+
+class Sites:
+    def __init__(self):
+        self._temp = None
+        self._lock = threading.Lock()
+        self._works = {}            # host -> method that worked, this session
+        self._infos = collections.OrderedDict()     # address -> (time, info, method)
+        self._updated = False
+
+    def close(self):
+        with self._lock:
+            temp, self._temp = self._temp, None
+        if temp:
+            shutil.rmtree(temp, ignore_errors=True)
+
+    # ------------------------------------------------------------- yt-dlp
+    def _scratch(self):
+        """yt-dlp keeps YouTube's player script here, so each video doesn't
+        fetch it again. Deleted when the app closes."""
+        with self._lock:
+            if not self._temp:
+                self._temp = tempfile.mkdtemp(prefix="ovm-")
+            return self._temp
+
+    def base(self, method, sign_in):
+        cmd = tools.command("yt-dlp")
+        if not cmd:
+            raise Failure("The download tools aren't installed yet.", "tools", "", "update_tools")
+        cmd = cmd + ["--ignore-config", "--encoding", "utf-8", "--color", "never",
+                     "--cache-dir", self._scratch(), "--socket-timeout", "20"]
+        deno, node = find_tool("deno"), find_tool("node")
+        if deno:
+            cmd += ["--js-runtimes", f"deno:{deno}"]
+        elif node:
+            cmd += ["--js-runtimes", f"node:{node}"]
+        ffmpeg = find_tool("ffmpeg")
+        if ffmpeg:
+            cmd += ["--ffmpeg-location", os.path.dirname(ffmpeg)]
+        if method == BROWSER:
+            cmd += ["--impersonate", ""]
+        if sign_in and method == SIGN_IN:
+            cmd += sign_in_args(sign_in)
+        return cmd
+
+    def _json_lines(self, cmd, control, text=None, each=None):
+        """Run yt-dlp and return (its JSON lines, its error output)."""
+        control.check()
+        proc = start(cmd, stdin=text is not None)
+        control.add(proc)
+        errors = []
+        reader = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
+        reader.start()
+        out = []
+        try:
+            if text is not None:
+                _feed(proc, text)
+            for line in proc.stdout:
+                if line.startswith("{"):
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        continue
+                    if each:
+                        each(out[-1])
+            proc.wait()
+            reader.join(5)
+        finally:
+            kill_tree(proc)
+            control.drop(proc)
+        control.check()
+        return out, "".join(errors)
+
+    # ------------------------------------------------- one method, then the next
+    def methods(self, url, sign_in):
+        order = [PLAIN, BROWSER] + ([SIGN_IN] if sign_in else []) + [SECOND]
+        known = self._works.get(urlparse(url).hostname)
+        if known in order:
+            order.remove(known)
+            order.insert(0, known)
+        return order
+
+    def ladder(self, url, sign_in, attempt, control, say=None):
+        """attempt(method) until one works. Raises the most useful Failure."""
+        failures = []
+        order = self.methods(url, sign_in)
+        retried = False
+        while order:
+            control.check()
+            method = order.pop(0)
+            if say and failures and METHOD_NAMES[method]:
+                say(f"Trying again with {METHOD_NAMES[method]}")
+            try:
+                result = attempt(method)
+                host = urlparse(url).hostname
+                if host:
+                    self._works[host] = method
+                return result, method
+            except Failure as exc:
+                failures.append(exc)
+                code = exc.code
+            if code in FINAL:
+                break
+            if code in NEEDS_SIGN_IN:
+                order = [SIGN_IN] if SIGN_IN in order else []
+            elif code == "network":
+                if retried:
+                    break
+                retried = True
+                control.wait(2)
+                order.insert(0, method)
+            elif code in ("tools", "unknown", "unsupported") and self._update_once(say):
+                order.insert(0, method)
+        vague = ("unknown", "unsupported", "blocked", "tools")
+        raise next((f for f in failures if f.code not in vague), failures[0])
+
+    def _update_once(self, say=None):
+        """After a failure that new tools may fix, update yt-dlp, but only
+        once per session. True if there is a newer one to try with."""
+        with self._lock:
+            if self._updated:
+                return False
+            self._updated = True
+        before = tools.version("yt-dlp")
+        if before and (tools.age_days(before) or 0) < 2:
+            return False
+        if say:
+            say("Updating the download tools")
+        try:
+            tools.install("yt-dlp")
+        except UserError:
+            return False
+        return tools.version("yt-dlp") != before
+
+    # ---------------------------------------------------------------- look
+    def look(self, url, control, sign_in=None, fmt=(), each=None, say=None):
+        """What a link holds: {title, kind, url, entries, info, method, gone}.
+        `info` is the full detail when it is a single video."""
+        cached = self.info(url)
+        if cached:
+            return self._one(url, *cached)
+
+        def attempt(method):
+            if method == SECOND:
+                return self._gallery_look(url, control)
+            got, errors = self._json_lines(
+                self.base(method, sign_in) + list(fmt)
+                + ["-j", "--flat-playlist", "--ignore-no-formats-error", "--", url],
+                control, each=each)
+            if not got:
+                raise explain(errors)
+            if len(got) == 1 and not _usable(got[0]):
+                raise explain(errors or "no video formats found")
+            return got
+        got, method = self.ladder(url, sign_in, attempt, control, say)
+        if method == SECOND:
+            return dict(got, method=method)
+        first = got[0]
+        if len(got) == 1 and not str(first.get("_type", "")).startswith("url") \
+                and not first.get("playlist_id"):
+            self.remember(url, first, method)
+            return self._one(url, first, method)
+
+        # A YouTube channel lists its tabs (videos, shorts, live) first
+        tabs = [g["url"] for g in got if g.get("ie_key") == "YoutubeTab" and g.get("url")]
+        if tabs and len(tabs) == len(got):
+            inner, errors = self._json_lines(
+                self.base(method, sign_in) + ["-j", "--flat-playlist", "--"] + tabs,
+                control, each=each)
+            got = inner or got
+        entries, seen, gone = [], set(), 0
+        for g in got:
+            if str(g.get("title") or "").lower() in GONE:
+                gone += 1
+                continue
+            e = entry_from(g)
+            key = (e["site"], e["id"])
+            if e["url"] and key not in seen:
+                seen.add(key)
+                entries.append(e)
+        channel = bool(tabs) or bool(re.search(r"youtube\.com/(@|c/|channel/|user/)", url))
+        title = (first.get("channel") if channel else None) or first.get("playlist_title") \
+            or first.get("playlist") or first.get("title") or url
+        return {"kind": "channel" if channel else "playlist", "title": title, "url": url,
+                "entries": entries, "info": None, "method": method, "gone": gone}
+
+    def _one(self, url, info, method):
+        e = entry_from(info)
+        e["url"] = e["url"] or url
+        return {"kind": "live" if e["live"] else "video", "title": e["title"], "url": url,
+                "entries": [e], "info": info, "method": method, "gone": 0}
+
+    def details(self, items, control, sign_in=None, progress=None, workers=3):
+        """Full details for several videos: {key: info} from (key, entry)."""
+        out, todo, lock = {}, [], threading.Lock()
+        for key, e in items:
+            known = self.info(e["url"])
+            if known:
+                out[key] = known[0]
+            else:
+                todo.append((key, e))
+        total, count = len(todo), [0]
+        chunks = [c for c in (todo[i::workers] for i in range(workers)) if c]
+        problems = []
+
+        def run(chunk):
+            keys = {}
+            for key, e in chunk:
+                keys[str(e["id"])] = keys[e["url"]] = (key, e)
+
+            def each(info):
+                hit = keys.get(str(info.get("id"))) or keys.get(info.get("original_url"))
+                if hit:
+                    with lock:
+                        out[hit[0]] = info
+                        count[0] += 1
+                        self.remember(hit[1]["url"], info, method)
+                    if progress:
+                        progress(count[0], total)
+            host = urlparse(chunk[0][1]["url"]).hostname
+            method = self._works.get(host, PLAIN)
+            if method == SECOND:
+                return
+            try:
+                self._json_lines(self.base(method, sign_in)
+                                 + ["-j", "--no-playlist", "--ignore-errors",
+                                    "--ignore-no-formats-error", "-a", "-"], control,
+                                 text="".join(e["url"] + "\n" for _, e in chunk), each=each)
+            except (Cancelled, UserError, OSError) as exc:
+                problems.append(exc)
+                control.stop() if isinstance(exc, Cancelled) else None
+        threads = [threading.Thread(target=run, args=(c,), daemon=True) for c in chunks]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        control.check()
+        return out
+
+    # ------------------------------------------------- details held in memory
+    def info(self, url):
+        with self._lock:
+            hit = self._infos.get(url)
+            if hit and time.time() - hit[0] < INFO_LIFE:
+                return hit[1], hit[2]
+            self._infos.pop(url, None)
+        return None
+
+    def remember(self, url, info, method):
+        with self._lock:
+            self._infos[url] = (time.time(), info, method)
+            self._infos.move_to_end(url)
+            while len(self._infos) > INFO_KEEP:
+                self._infos.popitem(last=False)
+
+    def forget(self, url):
+        with self._lock:
+            self._infos.pop(url, None)
+
+    # ------------------------------------------------------------ download
+    def download(self, entry, options, folder, control, report, again=0):
+        """Download one video. report(**changes) gets percent, speed, eta,
+        size, text and parts. Returns (path or None, method)."""
+        url = entry["url"]
+
+        def attempt(method):
+            if method == SECOND:
+                return self._gallery_get(url, options, folder, control, report)
+            return self._ytdlp_get(entry, options, folder, control, report, again, method)
+
+        return self.ladder(url, options.sign_in, attempt, control,
+                           lambda text: report(text=text))
+
+    def _ytdlp_get(self, entry, options, folder, control, report, again, method):
+        url = entry["url"]
+        known = self.info(url)
+        info = known[0] if known and known[1] == method else None
+        cmd = self.base(method, options.sign_in) + download_args(
+            options, folder, again, entry.get("live"), entry.get("duration"))
+        if entry.get("referer"):
+            cmd += ["--referer", entry["referer"]]
+        cmd += ["--no-playlist", "--newline", "--progress", "--no-quiet", "--no-simulate",
+                "--progress-delta", "0.3", "--progress-template", PROGRESS,
+                "--print", "after_move:OVMF|%(filepath)j"]
+        # The details were just fetched, so hand them over instead of asking
+        # the site again. yt-dlp falls back to the link if they have run out.
+        cmd += ["--load-info-json", "-"] if info else ["--", url]
+        proc = start(cmd, stdin=bool(info), merge=True)
+        control.add(proc)
+        tail = collections.deque(maxlen=60)
+        meter, path = Meter(info, options), None
+        try:
+            if info:
+                _feed(proc, json.dumps(info) + "\n")
+            for line in proc.stdout:
+                line = line.strip()
+                if line.startswith("OVMP|"):
+                    change = meter.read(line)
+                    if change:
+                        report(**change)
+                    continue
+                if line.startswith("OVMF|"):
+                    try:
+                        path = json.loads(line[5:])
+                    except ValueError:
+                        pass
+                    continue
+                if not line:
+                    continue
+                tail.append(line)
+                m = re.match(r"\[download\] Destination: (.+)", line)
+                if m:
+                    report(part=m.group(1))
+                step = next((text for mark, text in STEPS if line.startswith(mark)), None)
+                if step:
+                    report(text=step, speed=None, eta=None)
+            proc.wait()
+        finally:
+            kill_tree(proc)
+            control.drop(proc)
+        control.check()
+        if proc.returncode or not path:
+            self.forget(url)
+            raise explain("\n".join(tail))
+        return path
+
+    # ---------------------------------------------------------- gallery-dl
+    def _gallery(self):
+        cmd = tools.command("gallery-dl")
+        if not cmd:
+            try:
+                tools.install("gallery-dl")
+            except UserError as exc:
+                raise Failure("The second downloader couldn't be installed.", "unknown",
+                              exc.detail) from exc
+            cmd = tools.command("gallery-dl")
+        exts = ", ".join(repr(x[1:]) for x in sorted(VIDEO_EXTS))
+        return cmd + ["--config-ignore", "-o", "cache.file=", "--no-colors",
+                      "--filter", f"extension in ({exts},)"]
+
+    def _gallery_look(self, url, control):
+        control.check()
+        proc = start(self._gallery() + ["-j", "--", url])
+        control.add(proc)
+        try:
+            out, err = proc.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            raise Failure("The connection failed.", "network", "gallery-dl took too long",
+                          "retry") from None
+        finally:
+            kill_tree(proc)
+            control.drop(proc)
+        control.check()
+        try:
+            messages = json.loads(out or "[]")
+        except ValueError:
+            messages = []
+        files = [m for m in messages if isinstance(m, list) and len(m) == 3 and m[0] == 3
+                 and "." + str(m[2].get("extension", "")).lower() in VIDEO_EXTS]
+        if not files:
+            raise explain(err or "No media found")
+        meta = files[0][2]
+        title = next((str(meta[k]) for k in ("title", "description", "content", "filename")
+                      if meta.get(k)), url)[:150]
+        e = {"id": str(meta.get("id") or meta.get("filename")), "url": url, "title": title,
+             "site": meta.get("category"), "duration": None, "uploader": None, "thumb": None,
+             "live": False, "state": "new", "path": None, "files": len(files)}
+        return {"kind": "video", "title": title, "url": url, "entries": [e], "info": None,
+                "gone": 0}
+
+    def _gallery_get(self, url, options, folder, control, report):
+        if options.kind != VIDEO or options.is_part:
+            raise Failure("Only whole videos can be downloaded from this site.",
+                          "unsupported", "", None)
+        cmd = self._gallery() + ["-D", folder, "--no-mtime",
+                                 "-f", "{title|filename:.150} [{id|filename}].{extension}"]
+        if options.limit_rate:
+            cmd += ["--limit-rate", str(options.limit_rate)]
+        report(text="Downloading with the second downloader", percent=None)
+        proc = start(cmd + ["--", url], merge=True)
+        control.add(proc)
+        paths, tail = [], collections.deque(maxlen=60)
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                path = line[2:] if line.startswith("# ") else line
+                if os.path.isabs(path) and os.path.isfile(path):
+                    paths.append(path)
+                elif line:
+                    tail.append(line)
+            proc.wait()
+        finally:
+            kill_tree(proc)
+            control.drop(proc)
+        control.check()
+        if proc.returncode or not paths:
+            raise explain("\n".join(tail) or "No media found")
+        return paths[-1]
+
+
+class Meter:
+    """One steady percentage for a video whose picture and sound are
+    downloaded one after the other."""
+
+    def __init__(self, info, options):
+        wanted = (info or {}).get("requested_formats") or ([info] if info else [])
+        self.sizes = {f.get("format_id"): f.get("filesize") or f.get("filesize_approx")
+                      for f in wanted}
+        self.total = sum(self.sizes.values()) if self.sizes and all(self.sizes.values()) \
+            and not options.is_part else None
+        self.parts = max(1, len(wanted))
+        self.seen = {}              # format -> (done, total)
+        self.percent = 0
+
+    def read(self, line):
+        try:
+            _, status, done, total, speed, eta, fmt = line.split("|", 6)
+        except ValueError:
+            return None
+        done, total, speed, eta = (_float(x) for x in (done, total, speed, eta))
+        if done is None:
+            return None
+        self.seen[fmt] = (done, total or self.sizes.get(fmt))
+        got = sum(d for d, _ in self.seen.values())
+        if self.total:
+            percent = 100 * got / self.total
+            size = self.total
+            if speed:
+                eta = max(0, self.total - got) / speed
+        else:
+            shares = [min(1, d / t) for d, t in self.seen.values() if t]
+            percent = 100 * sum(shares) / max(self.parts, len(self.seen)) if shares else None
+            size = sum(t or d for d, t in self.seen.values())
+        if percent is not None:
+            # estimates move about; the bar shouldn't go backwards
+            percent = self.percent = round(max(self.percent, min(percent, 99.9)), 1)
+        return {"percent": percent, "speed": speed, "eta": eta, "size": int(size),
+                "text": "Downloading", "done_bytes": int(got)}
+
+
+def _float(x):
+    try:
+        return float(x)
+    except ValueError:
+        return None
+
+
+def _usable(info):
+    """Has something to download, or is a list entry that points elsewhere."""
+    return bool(info.get("formats") or info.get("url") or info.get("entries"))
+
+
+def _feed(proc, text):
+    try:
+        with proc.stdin:
+            proc.stdin.write(text)
+    except OSError:
+        pass            # it ended early; its output says why
+
+
+def join_parts(parts, path):
+    """Make a normal video from what a stopped live recording left behind."""
+    ffmpeg = find_tool("ffmpeg")
+    if not ffmpeg:
+        raise UserError("ffmpeg is needed to finish the recording.", "tools")
+    cmd = [ffmpeg, "-v", "error", "-n"]
+    for p in parts:
+        cmd += ["-i", p]
+    for i in range(len(parts)):
+        cmd += ["-map", f"{i}:v?", "-map", f"{i}:a?"]
+    r = subprocess.run(cmd + ["-c", "copy", path], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+                       creationflags=SUBPROC_FLAGS)
+    if r.returncode or not os.path.isfile(path):
+        raise UserError("The recording couldn't be finished.", "failed", r.stderr[-500:])
+    return path
