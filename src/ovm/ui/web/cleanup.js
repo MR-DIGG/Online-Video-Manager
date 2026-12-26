@@ -16,16 +16,39 @@ Screens.cleanup = (() => {
   }), 'go');
   const KIND = { identical: ['Identical copies', 'green'], same_video: ['Same video, different file', 'amber'], maybe: ['Might be the same', 'dim'] };
   const victims = () => groups.filter(g => on.has(g.id)).flatMap(g => g.files.filter(f => f.path !== keep.get(g.id)));
+  const stamp = f => ({ path: f.path, size: f.size, mtime: f.mtime });
+  // Take files out of the results; a group needs a kept file and a copy.
+  function drop(gone) {
+    const before = groups.length;
+    groups = groups.map(g => ({ ...g, files: g.files.filter(f => !gone.has(f.path)) })).filter(g => g.files.length > 1);
+    // Never pick a new file to keep without the person seeing it.
+    for (const g of groups) if (!g.files.some(f => f.path === keep.get(g.id))) { keep.set(g.id, g.files[0].path); on.delete(g.id); }
+    if (!before) return;
+    bad = bad.filter(b => !gone.has(b.path));
+    if (groups.length) draw(bad); else if (bad.length) { draw(bad); } else { out.replaceChildren(h('div.empty', {}, h('b', {}, 'Nothing left to clean up'), 'Look again to check the folders as they are now.')); foot(); }
+  }
   const remove = btn('', guard(async () => {
     const v = victims();
     if (!await confirmBox('Move the extra copies to the Recycle Bin?', `${plural(v.length, 'file')}, ${size(v.reduce((a, f) => a + f.size, 0))}. The ones marked Keep stay. You can get the others back from the Recycle Bin.`, 'Move to Recycle Bin', 'bad')) return;
-    const r = await OVM.call('folder.recycle', { paths: v.map(f => f.path) }), failed = new Set(r.failed.map(f => f.path));
+    const act = groups.filter(g => on.has(g.id)).map(g => ({ keep: stamp(g.files.find(f => f.path === keep.get(g.id))), extras: g.files.filter(f => f.path !== keep.get(g.id)).map(stamp) }));
+    const r = await OVM.call('folder.recycle_copies', { groups: act }), failed = new Set(r.failed.map(f => f.path));
     if (failed.size) toast(`${plural(failed.size, 'file')} could not be moved. ${r.failed[0].message}`, 'bad', 9000); else toast(`${plural(v.length, 'file')} moved to the Recycle Bin.`, 'ok');
-    const gone = new Set(v.map(f => f.path).filter(p => !failed.has(p)));
-    groups = groups.map(g => ({ ...g, files: g.files.filter(f => !gone.has(f.path)) })).filter(g => g.files.length > 1); draw([]);
+    drop(new Set(v.map(f => f.path).filter(p => !failed.has(p)))); fresh();
   }), 'bad');
 
+  // Files were renamed, moved or replaced since the search: take them out.
+  let timer = null;
+  async function fresh() {
+    timer = null;
+    if (!groups.length || job) return;
+    const files = groups.flatMap(g => g.files.map(stamp));
+    try { const gone = new Set(await OVM.call('folder.changed_files', { files })); if (gone.size) drop(gone); } catch (e) { console.error(e); }
+  }
+  OVM.on('folder.changed', () => { if (!timer && groups.length) timer = setTimeout(fresh, 700); });
+
+  let bad = [];           // broken files from the last search
   function draw(broken, note) {
+    bad = broken;
     if (!groups.length) out.replaceChildren(h('div.empty', {}, h('b', {}, 'No duplicates'), other.checked ? 'Every video in these folders is different.' : 'No two files are exactly the same. To find the same video in another quality, tick the slower search above.'));
     else out.replaceChildren(...groups.map(card));
     if (note) out.prepend(h('div.card.amber', {}, note));
@@ -59,5 +82,5 @@ Screens.cleanup = (() => {
       btn('Add a folder', guard(async () => { const p = await OVM.call('shell.pick_folder'); if (p && !folders.includes(p)) { folders.push(p); places(); } }), 'q'), h('label.c', {}, deep, 'Subfolders'), h('label.c', { title: 'Also lists broken files. With thousands of videos this can take many minutes. You can stop it and carry on later.' }, other, 'Also look for other qualities (slower)'));
   }
   root.append(h('div.pad', {}, h('h1', {}, 'Clean up'), where, out), h('div.foot', {}, scan, remove, note));
-  return { init() { folders = [State.workdir]; places(); start(); foot(); }, folder() { if (!groups.length && folders.length < 2) { folders = [State.workdir]; places(); } } };
+  return { init() { folders = [State.workdir]; places(); start(); foot(); }, show() { fresh(); }, folder() { if (!groups.length && folders.length < 2) { folders = [State.workdir]; places(); } } };
 })();

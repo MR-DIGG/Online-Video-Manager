@@ -134,6 +134,7 @@ def demo_folder(app):
               "status": [["landed", "rename"], ["new", "rename"], ["rename"], [], [], []][i % 6] if i < 30 else []}
              for i in range(60)]
     done = {"undo": False}
+    demo_files = lambda: files      # noqa: E731
 
     def thumb(rest, query):
         n = sum(map(ord, query["path"])) % 360
@@ -155,6 +156,9 @@ def demo_folder(app):
                     "broken": [{"path": "/v/half.mp4", "why": "Unfinished download"}], "note": None}
         return app.jobs.start("folder.scan", "Looking", work)
     app.api("folder.not_duplicates")(lambda paths: None)
+
+    app.api("folder.changed_files")(lambda files: [f["path"] for f in files if f["path"] not in [x["path"] for x in demo_files()]])
+    app.api("folder.recycle_copies")(lambda groups: recycle([f["path"] for g in groups for f in g["extras"]]))
 
     @app.api("folder.recycle")
     def recycle(paths):
