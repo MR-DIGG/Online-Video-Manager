@@ -10,6 +10,7 @@ import os
 import queue
 import re
 import secrets
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -36,6 +37,15 @@ def content_type(path):
     return TYPES.get(ext) or mimetypes.guess_type(path)[0] or "application/octet-stream"
 
 
+class _Httpd(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        """A page that stops reading halfway, like a closed video, is normal."""
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+
 class Server:
     def __init__(self, app):
         self.app = app
@@ -45,8 +55,7 @@ class Server:
         self._media = {}            # id -> path
         self._media_ids = {}        # path -> id
         self._lock = threading.Lock()
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
-        self.httpd.daemon_threads = True
+        self.httpd = _Httpd(("127.0.0.1", 0), self._handler())
         self.port = self.httpd.server_address[1]
         self._thread = None
 

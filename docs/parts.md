@@ -10,15 +10,13 @@ pull requests into it, never into `main` (a push there publishes a release).
 
 | Part | Files | Page |
 | --- | --- | --- |
-| Interface | `core/`, `ui/`, `__main__.py`, `util.py`, `theme.py`, `app.py`, `.github/`, `requirements*.txt`, `docs/`, `README.md`, `tests/test_shell.py` | `ui/web/`: main window, with the Download, Folder and Clean up screens |
+| Interface | `core/`, `ui/`, `__main__.py`, `util.py`, `theme.py`, `.github/`, `requirements*.txt`, `docs/`, `README.md`, `tests/test_shell.py` | `ui/web/`: main window, with the Download, Folder and Clean up screens |
 | Multiplay | `player/`, `tests/test_multiplay*.py` | `player/web/`: its whole page, shown in the main window and in windows of its own |
 | Downloads | `downloads/`, `tests/test_downloads*.py` | none, the Interface builds the screen |
 | Folder tools | `folder/`, `tests/test_folder*.py` | none, the Interface builds the screens |
 
 Stay in your own files. Need something in `core/`? Ask the Interface thread.
-The old `app.py`, `downloader.py` and `dupes.py` run the 1.1 window: copy code
-out of them into your package and don't edit them. The Interface removes them
-at the end. Need a new Python package? Ask first; the exe has to bundle it.
+Need a new Python package? Ask first; the exe has to bundle it.
 
 ## Rules from Ian
 
@@ -89,7 +87,7 @@ telling the Interface thread. "→ job" means the value is the job's result.
 `info()`, `set(values)`, `pick_folder(start?)` → path or null,
 `pick_files(start?, types?)` → paths, `open_path(path)`, `reveal(path)`,
 `screens()` → `[{index,width,height}]`, `open_window(page, title?, screen?, fullscreen?)` → win,
-`close_window(win)`, `fullscreen(win?)`. Event `shell.workdir` (path).
+`close_window(win)`, `fullscreen(win?, on?)`. Event `shell.workdir` (path).
 A window's own id is `?win=` in its address. Without windows (tests) the ones
 that need one fail with code `no_window`.
 
@@ -157,7 +155,8 @@ Its functions and page are its own. The main window shows
 menu, so in `embed` mode the page brings its own controls but no app title.
 Sent to the frame with `postMessage`: `{type: "play", folders: [..], paths: [..], mode?: "compare"}`
 when someone picks videos in the Folder or Clean up screen, and `{type: "visible", on: bool}`:
-stop playing when hidden. More walls: `shell.open_window("multiplay/index.html?...")`.
+stop playing when hidden. The frame sends `{type: "fullscreen", on: bool}` to get
+the whole window, and is sent the same with `on: false` when that ends. More walls: `shell.open_window("multiplay/index.html?...")`.
 
 ## Try it
 

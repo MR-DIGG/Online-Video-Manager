@@ -1,7 +1,9 @@
 import json
 import os
+import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -10,7 +12,8 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from ovm.core import Cancelled, UserError  # noqa: E402
-from ovm.core.media import header_duration  # noqa: E402
+from ovm.core.media import header_duration, kill_tree  # noqa: E402
+from ovm.ui import shell  # noqa: E402
 from ovm.ui.shell import build_app  # noqa: E402
 from ovm.util import Settings  # noqa: E402
 
@@ -92,3 +95,46 @@ def test_header_duration_rejects_junk(tmp_path):
     f.write_bytes(b"\0\0\0\x18ftypisom" + b"\0" * 50)
     assert header_duration(str(f)) is None
     assert Cancelled
+
+
+def test_kill_tree_ends_children():
+    """Like yt-dlp.exe, or an ffmpeg behind a starter program: a parent whose
+    child holds the output pipe."""
+    child = "import time; print('up', flush=True); time.sleep(60)"
+    parent = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {child!r}])"
+    code = parent if sys.platform.startswith("win") else child
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+    assert proc.stdout.readline().strip() == b"up"
+    start = time.time()
+    kill_tree(proc)
+    proc.stdout.read()          # returns only once nothing holds the pipe
+    proc.wait()
+    assert time.time() - start < 20
+
+
+def test_old_scan_caches_go_to_the_recycle_bin(tmp_path, monkeypatch):
+    monkeypatch.setattr(shell, "data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(shell.os.path, "expanduser", lambda p: str(tmp_path / "home"))
+    (tmp_path / "scan_cache.json").write_text("{}")
+    (tmp_path / "settings.json").write_text("{}")
+    gone = []
+    monkeypatch.setattr(shell, "recycle", gone.extend)
+    shell._recycle_old_caches()
+    assert gone == [str(tmp_path / "scan_cache.json")]
+
+
+class FakeWindow:
+    def __init__(self):
+        self.toggles = 0
+
+    def toggle_fullscreen(self):
+        self.toggles += 1
+
+
+def test_fullscreen_only_changes_when_needed(app):
+    app.windows = shell.Windows(app)
+    w = app.windows._windows["w1"] = FakeWindow()
+    for on in (True, True, False, False):
+        app.call("shell.fullscreen", {"win": "w1", "on": on})
+    assert w.toggles == 2 and not app.windows.is_full(w)
+    app.windows = None

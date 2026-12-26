@@ -186,9 +186,9 @@ Screens.download = (() => {
     if (i.state === 'done' && i.path) acts.append(btn('Play', guard(() => OVM.call('shell.open_path', { path: i.path })), 'q s'), btn('Show file', guard(() => OVM.call('shell.reveal', { path: i.path })), 'q s'));
     acts.append(h('button.x', { title: 'Remove from the queue', onclick: guard(() => OVM.call('downloads.remove', { ids: [i.id] })) }, '✕'));
     const color = { running: 'amber', done: 'green', failed: 'red' }[i.state] || 'dim';
-    const el = h('div.it', { draggable: i.state === 'waiting' }, picture(i.thumb),
+    const el = h('div.it', { draggable: i.state === 'waiting' }, picture(i.thumb || (i.state === 'done' && i.path && 'thumb/?path=' + encodeURIComponent(i.path))),
       h('div', { style: 'min-width:0' }, h('div.cut', { title: i.url }, i.title || i.url),
-        i.state === 'failed' && i.error ? h('div.red.small', {}, i.error.message, i.error.detail && h('details', {}, h('summary', {}, 'Details'), h('pre', {}, i.error.detail))) : (i.text || i.group_title) && h('div.dim.small.cut', {}, i.text || i.group_title),
+        i.state === 'failed' && i.error ? h('div.red.small', {}, i.error.message, i.error.detail && h('details', {}, h('summary', {}, 'Details'), h('pre', {}, i.error.detail))) : (sub => sub && h('div.dim.small.cut', {}, sub))(i.text && i.text !== 'Done' ? i.text : i.group_title),
         i.state === 'running' && h('div.bar' + (i.percent == null ? '.busy' : ''), {}, h('i', i.percent == null ? {} : { style: `width:${i.percent}%` }))),
       h('div', {}, h('div.' + color, {}, STATE[i.state]), h('div.dim.small', {}, bits)), acts);
     el.dataset.id = i.id;

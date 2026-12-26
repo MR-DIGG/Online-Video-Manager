@@ -36,8 +36,8 @@ def main(argv=None):
         return serve(args.serve or None)
 
     if args.multiplay is not None:
-        from .player.window import run_player
-        return run_player(args.multiplay or None, smoke=args.smoke_test)
+        from .ui.shell import run_wall
+        return run_wall(args.multiplay or None, smoke=args.smoke_test)
 
     from .ui.shell import run
     return run(smoke=args.smoke_test)

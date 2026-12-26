@@ -1,10 +1,20 @@
 // Menu, Multiplay's frame, and start-up.
 Screens.multiplay = (() => {
   const root = $('#multiplay'); let frame = null, ready = false, wait = null, played = '';
+  const WIN = new URLSearchParams(location.search).get('win');
   const send = m => { if (ready) frame.contentWindow.postMessage(m, location.origin); };
+  // The wall asks for the whole window: the menu goes, and the window follows.
+  window.addEventListener('message', e => {
+    if (e.origin !== location.origin || !frame || e.source !== frame.contentWindow || !e.data || e.data.type !== 'fullscreen') return;
+    document.body.classList.toggle('full', e.data.on);
+    OVM.call('shell.fullscreen', { win: WIN, on: e.data.on }).catch(() => {
+      if (e.data.on) document.documentElement.requestFullscreen().catch(() => {}); else if (document.fullscreenElement) document.exitFullscreen();
+    });
+  });
+  document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && document.body.classList.contains('full')) { document.body.classList.remove('full'); send({ type: 'fullscreen', on: false }); } });
   function open() {
     if (frame) return;
-    frame = h('iframe', { src: OVM.url('multiplay/index.html?embed=1'), title: 'Multiplay', allow: 'fullscreen; autoplay' });
+    frame = h('iframe', { src: OVM.url('multiplay/index.html?embed=1' + (WIN ? '&win=' + WIN : '')), title: 'Multiplay', allow: 'fullscreen; autoplay' });
     frame.addEventListener('load', () => { ready = true; const m = wait; wait = null; send({ type: 'visible', on: root.classList.contains('on') }); if (m) send(m); });
     root.append(frame);
   }

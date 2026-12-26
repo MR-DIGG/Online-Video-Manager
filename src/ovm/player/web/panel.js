@@ -472,7 +472,7 @@
     document.body.classList.toggle('bare', on);
     if (EMBED && parent !== window) parent.postMessage({ type: 'fullscreen', on }, location.origin);
     else {
-      try { await OVM.call('shell.fullscreen', { win: WIN }); }
+      try { await OVM.call('shell.fullscreen', { win: WIN, on }); }
       catch (e) { if (on) document.documentElement.requestFullscreen().catch(() => {}); else if (document.fullscreenElement) document.exitFullscreen(); }
     }
     Wall.placeAll(); wake();
@@ -557,6 +557,8 @@
   });
   OVM.on('shell.workdir', () => { if (EMBED && !playing) open({}).catch(oops); });
 
+  const problems = [];
+  window.addEventListener('error', e => problems.push(e.message));
   (async () => {
     notice(); refresh();
     try {
@@ -566,6 +568,6 @@
       }
       await open({ folders: query.getAll('folder') });
       if (!EMBED && !query.has('wait')) begin();
-    } catch (e) { ready = true; notice(); oops(e); }
-  })();
+    } catch (e) { ready = true; notice(); oops(e); problems.push(e.message); }
+  })().finally(() => { if (!EMBED && !EXTRA) OVM.call('shell.ready', { problems }).catch(() => {}); });
 })();

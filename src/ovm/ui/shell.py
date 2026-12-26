@@ -4,10 +4,12 @@ windows (pywebview). Works without windows too, for tests: --serve."""
 import os
 import subprocess
 import threading
+from urllib.parse import quote
 
 from .. import APP_NAME, __version__, theme
 from ..core import App, UserError
-from ..util import IS_WINDOWS, open_path, resource_path
+from ..folder.change import recycle
+from ..util import IS_WINDOWS, data_dir, open_path, resource_path
 
 
 class Windows:
@@ -16,6 +18,7 @@ class Windows:
     def __init__(self, app):
         self.app = app
         self._windows = {}
+        self._full = set()          # ids of the windows that fill their screen
         self._count = 0
         self._lock = threading.Lock()
 
@@ -31,6 +34,8 @@ class Windows:
                                   min_size=(640, 400), background_color=theme.BG,
                                   fullscreen=fullscreen, text_select=False, **extra)
         self._windows[win] = w
+        if fullscreen:
+            self._full.add(win)
         w.events.closed += lambda: self._windows.pop(win, None)
         return win
 
@@ -39,6 +44,17 @@ class Windows:
         if w is None:
             raise UserError("This needs the app's own window.", "no_window")
         return w
+
+    def fullscreen(self, win, on=None):
+        """Turn it on or off; without `on`, the other way round."""
+        w = self.get(win)
+        win = next(k for k, v in self._windows.items() if v is w)
+        if on is None or on != (win in self._full):
+            self._full ^= {win}
+            w.toggle_fullscreen()
+
+    def is_full(self, w):
+        return any(self._windows.get(k) is w for k in self._full)
 
     def close(self, win):
         w = self._windows.get(win)
@@ -128,8 +144,8 @@ def register(app):
         _windows(app).close(win)
 
     @app.api("shell.fullscreen")
-    def fullscreen(win=None):
-        _windows(app).get(win).toggle_fullscreen()
+    def fullscreen(win=None, on=None):
+        _windows(app).fullscreen(win, on)
 
 
 def build_app(settings=None):
@@ -142,13 +158,13 @@ def build_app(settings=None):
     return app
 
 
-def _browser_fallback(app):
+def _browser_fallback(app, page):
     """No web view on this PC: show the app in the web browser, and keep a
     small window open that stops it."""
     import tkinter as tk
     import webbrowser
     app.windows = None
-    webbrowser.open(app.server.url)
+    webbrowser.open(app.server.url + page)
     root = tk.Tk()
     root.title(APP_NAME)
     root.configure(bg=theme.BG, padx=18, pady=14)
@@ -158,19 +174,35 @@ def _browser_fallback(app):
     return 0
 
 
-def run(folder=None, page="ui/index.html", smoke=False):
+def run_wall(folder=None, smoke=False):
+    """Multiplay alone, in a window of its own."""
+    page = "multiplay/index.html"
+    if folder and os.path.isdir(folder):
+        page += "?folder=" + quote(os.path.abspath(folder))
+    return run(page, smoke)
+
+
+def _recycle_old_caches():
+    """1.x kept a list of every file it had compared. 2.0 keeps none."""
+    for path in (os.path.join(data_dir(), "scan_cache.json"),
+                 os.path.join(os.path.expanduser("~"), ".ytdlp_deck_cache.json")):
+        if os.path.isfile(path):
+            recycle([path])
+
+
+def run(page="ui/index.html", smoke=False):
     """The real app. Returns the exit code."""
     app = build_app()
     if smoke:                       # a test run must not touch real settings
         app.settings.save = lambda: None
-    if folder and os.path.isdir(folder):
-        app.settings.set("workdir", os.path.abspath(folder))
+    else:
+        _recycle_old_caches()
     app.start()
     try:
         try:
             import webview
         except Exception:
-            return 3 if smoke else _browser_fallback(app)
+            return 3 if smoke else _browser_fallback(app, page)
         app.windows = Windows(app)
         width, height = _saved_size(app)
         main = app.windows.get(app.windows.open(page, APP_NAME, width, height))
@@ -185,7 +217,7 @@ def run(folder=None, page="ui/index.html", smoke=False):
                 threading.Timer(0.5, main.destroy).start()
 
         def closing():
-            if not smoke:
+            if page.startswith("ui/") and not app.windows.is_full(main):
                 app.set_settings({"geometry": f"{main.width}x{main.height}"})
             if any(j["state"] == "running" for j in app.jobs.list()) or app.busy():
                 return main.create_confirmation_dialog(
@@ -206,7 +238,7 @@ def run(folder=None, page="ui/index.html", smoke=False):
             webview.start(icon=resource_path("assets", "icon.ico"))
         except Exception as exc:
             print(f"web view failed: {exc}", flush=True)
-            return 5 if smoke else _browser_fallback(app)
+            return 5 if smoke else _browser_fallback(app, page)
         return result["code"]
     finally:
         app.close()
