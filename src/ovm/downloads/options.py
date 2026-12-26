@@ -125,10 +125,10 @@ def safe_name(text, fallback="Other"):
     return text
 
 
-def name_template(o, again=0, use_id=True):
+def name_template(o, again=0, name=None):
     """yt-dlp's name for the file. Parts and repeats get names of their own,
     so they never collide with the full video."""
-    name = "%(title).180B [%(id)s]" if use_id else "%(title).180B"
+    name = name.replace("%", "%%") if name else "%(title).180B [%(id)s]"
     if o.is_part:
         end = clock(o.end) if o.end is not None else "end"
         name += f" ({clock(o.start or 0)}-{end})"
@@ -137,13 +137,13 @@ def name_template(o, again=0, use_id=True):
     return name + ".%(ext)s"
 
 
-def download_args(o, folder, again=0, live=False, duration=None):
+def download_args(o, folder, again=0, live=False, duration=None, name=None):
     """Everything that describes the wanted file, for one video."""
     args = o.format_args()
     if live and not o.format_id:
         # one stream that holds both, so that stopping leaves a usable file
         args = ["-f", "b/bv*+ba"] if o.kind == VIDEO else args
-    args += ["-o", name_template(o, again), "-P", folder,
+    args += ["-o", name_template(o, again, name), "-P", folder,
              "--no-overwrites", "--continue", "-N", "4"]
     if o.limit_rate:
         args += ["--limit-rate", str(o.limit_rate)]

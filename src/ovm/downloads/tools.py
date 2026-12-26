@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 from ..core import UserError
 from ..core.media import find_tool, tools_dir
@@ -228,4 +229,29 @@ def missing(names):
 
 
 def status():
-    return [{"id": n, "name": n, "version": version(n), "why": WHY[n]} for n in WHY]
+    with ThreadPoolExecutor(len(WHY)) as pool:      # each one takes a second or so to start
+        found = list(pool.map(version, WHY))
+    return [{"id": n, "name": n, "version": v, "why": WHY[n]} for n, v in zip(WHY, found)]
+
+
+def main(folder):
+    """Install everything into a folder: python -m ovm.downloads.tools FOLDER.
+    The build uses it to check that the real downloads still work."""
+    global tools_dir
+    os.makedirs(folder, exist_ok=True)
+    tools_dir = lambda: folder                      # noqa: E731
+    os.environ["PATH"] = folder + os.pathsep + os.environ["PATH"]
+    failed = 0
+    for name in GETTERS:
+        started = time.time()
+        try:
+            install(name)
+            print(f"{name} {version(name)} in {time.time() - started:.0f} s", flush=True)
+        except UserError as exc:
+            failed += 1
+            print(f"{name}: {exc.message} {exc.detail}", flush=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(os.path.abspath(sys.argv[1])))

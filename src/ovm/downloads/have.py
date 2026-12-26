@@ -25,7 +25,7 @@ from .options import AUDIO, VIDEO
 NEW, HAVE, PROBABLY = "new", "have", "probably"
 
 ROUNDED = 1.25      # seconds: sites round lengths up, down or to the nearest
-EXACT = 0.15        # seconds: when the site gives an exact length
+EXACT = 0.2         # seconds: when the site gives an exact length
 EXTRAS = 300_000    # bytes that subtitles or a small cover picture can add
 TAG = re.compile(r"\[([^\[\]]+)\](?: \([^()]*\))*$")
 PART = re.compile(r"\((?:\d+h)?\d+m\d\ds-(?:(?:\d+h)?\d+m\d\ds|end)\)")

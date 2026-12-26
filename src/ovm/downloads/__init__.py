@@ -2,7 +2,7 @@
 Owned by the Downloads build; see docs/parts.md."""
 
 from ..core import UserError
-from . import tools
+from . import catch, tools
 from .options import PRESETS, Options
 from .queue import Queue
 from .sites import Control, Sites, clean_url
@@ -15,6 +15,7 @@ def register(app):
     queue = Queue(app, sites)
     app.on_close(queue.close)
     app.on_close(sites.close)
+    app.on_busy(queue.busy)
     app.downloads = queue           # for tests
 
     def listing(job, url, folder, sign_in=None, kind=None):
@@ -78,6 +79,17 @@ def register(app):
                 raise UserError("Quality can only be chosen for a single video.", "not_a_video")
             return choices(found["info"])
         return app.jobs.start("downloads.formats", "Looking at the qualities", work)
+
+    @app.api("downloads.catch")
+    def catch_(url):
+        url = _link(url)
+        if app.windows is None:
+            raise UserError("This needs the app's own window.", "no_window")
+
+        def work(job):
+            media, title = catch.watch(url, job, catch.open_window)
+            return queue.caught(url, media, title)
+        return app.jobs.start("downloads.catch", "Watching the page", work)
 
     app.api("downloads.add")(lambda entries, options=None: queue.add(entries, options))
     app.api("downloads.queue")(queue.snapshot)

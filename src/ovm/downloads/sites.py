@@ -307,6 +307,9 @@ class Sites:
         channel = bool(tabs) or bool(re.search(r"youtube\.com/(@|c/|channel/|user/)", url))
         title = (first.get("channel") if channel else None) or first.get("playlist_title") \
             or first.get("playlist") or first.get("title") or url
+        if not url.startswith("ytsearch"):
+            for e in entries:
+                e["list"] = title       # for "each playlist in its own folder"
         return {"kind": "channel" if channel else "playlist", "title": title, "url": url,
                 "entries": entries, "info": None, "method": method, "gone": gone}
 
@@ -402,7 +405,7 @@ class Sites:
         known = self.info(url)
         info = known[0] if known and known[1] == method else None
         cmd = self.base(method, options.sign_in) + download_args(
-            options, folder, again, entry.get("live"), entry.get("duration"))
+            options, folder, again, entry.get("live"), entry.get("duration"), entry.get("name"))
         if entry.get("referer"):
             cmd += ["--referer", entry["referer"]]
         cmd += ["--no-playlist", "--newline", "--progress", "--no-quiet", "--no-simulate",

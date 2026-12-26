@@ -174,6 +174,22 @@ class Queue:
                     i.state, i.error, i.text, i.percent = WAITING, None, "", None
         self.start()
 
+    def caught(self, page, media, title):
+        """A page's video was found by playing it. Its failed item gets it, or
+        a new one if there is none. Returns the Item."""
+        title = title.strip() or safe_name(page.split("://", 1)[-1])
+        entry = dict(EMPTY_ENTRY, url=media, title=title, name=safe_name(title), referer=page)
+        with self._lock:
+            item = next((i for i in self._items if i.state == FAILED and i.entry["url"] == page), None)
+            if item is None:
+                options = Options.make({}, self.app.get_settings(), self.app.workdir)
+                item = Item(f"d{next(self._ids)}", entry, options)
+                self._items.append(item)
+            item.entry, item.listed = entry, True
+            item.state, item.error, item.text = WAITING, None, ""
+        self.start()
+        return item.to_dict()
+
     def finish(self, ids):
         """Stop a live recording and keep what was recorded."""
         with self._lock:
@@ -210,6 +226,10 @@ class Queue:
             running = [i for i in self._items if i.state == RUNNING]
             self._wake.notify_all()
         self._halt(running, WAITING)
+
+    def busy(self):
+        with self._lock:
+            return any(i.state == RUNNING for i in self._items)
 
     @staticmethod
     def _halt(items, intent):
@@ -334,7 +354,8 @@ class Queue:
 
         folder = o.folder
         if o.own_folder:
-            folder = os.path.join(folder, safe_name(item.group_title or e.get("uploader")))
+            folder = os.path.join(folder, safe_name(e.get("list") or item.group_title
+                                                    or e.get("uploader")))
             os.makedirs(folder, exist_ok=True)
         again = 0
         if not o.is_part and e.get("id"):

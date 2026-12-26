@@ -13,15 +13,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-pytest.importorskip("yt_dlp")
-if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
-    pytest.skip("needs ffmpeg", allow_module_level=True)
+if not all(map(shutil.which, ("yt-dlp", "gallery-dl", "ffmpeg", "ffprobe"))):
+    pytest.skip("needs yt-dlp, gallery-dl and ffmpeg", allow_module_level=True)
 
 from ovm.downloads import tools  # noqa: E402
+from ovm.downloads.sites import Sites  # noqa: E402
 from ovm.ui.shell import build_app  # noqa: E402
 from ovm.util import Settings  # noqa: E402
 
-PLUGINS = os.path.join(os.path.dirname(__file__), "fake_site")
+PLUGINS = os.path.abspath(os.path.dirname(__file__))      # holds fake_site/
 VIDEOS = {"aaa1": ("First: song?", 6.4, 440), "bbb2": ("Second song", 6.4, 550),
           "ccc3": ("Third song", 9.2, 660), "ddd4": ("Fourth song", 12.0, 770)}
 
@@ -159,7 +159,8 @@ def site(media):
 
 @pytest.fixture
 def app(tmp_path, monkeypatch):
-    monkeypatch.setenv("PYTHONPATH", PLUGINS)
+    base = Sites.base
+    monkeypatch.setattr(Sites, "base", lambda *a: base(*a) + ["--plugin-dirs", PLUGINS])
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "data"))
     # nothing may be fetched from the internet
@@ -305,14 +306,15 @@ def test_reasons(app, site):
 
 
 def test_a_site_that_only_lets_browsers_in(app, site):
-    pytest.importorskip("curl_cffi")
+    if "curl_cffi" not in subprocess.run(["yt-dlp", "--list-impersonate-targets"],
+                                         capture_output=True, text=True).stdout:
+        pytest.skip("this yt-dlp can't look like a browser")
     app.call("downloads.add", {"entries": [site.url + "/browser/ccc3-360.mp4"]})
     item = finish(app)[0]
     assert item["state"] == "done" and item["method"] == "browser look", item
 
 
 def test_second_downloader(app, site):
-    pytest.importorskip("gallery_dl")
     from ovm.downloads import sites as s
     app.downloads.sites._works["127.0.0.1"] = s.SECOND
     app.call("downloads.add", {"entries": [site.url + "/file/ccc3-360.mp4"]})
@@ -378,6 +380,16 @@ def test_live_recording_can_be_finished(app, site, tmp_path):
     assert item["state"] == "done", item
     assert length(item["path"]) > 3
     assert names(app) == [os.path.basename(item["path"])]
+
+
+def test_a_video_caught_on_a_page(app, site):
+    page = site.url + "/page/x"
+    app.call("downloads.add", {"entries": [page]})
+    assert finish(app)[0]["error"]["action"] == "open_page"
+    app.downloads.caught(page, site.url + "/file/ccc3-360.mp4", "100% great: clip")
+    item = finish(app)[0]
+    assert item["state"] == "done", item
+    assert names(app) == ["100% great_ clip.mp4"]
 
 
 def test_nothing_is_written_about_the_downloads(app, site, tmp_path):
