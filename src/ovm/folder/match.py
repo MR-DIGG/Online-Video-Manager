@@ -1,57 +1,39 @@
-"""Finds duplicate videos, cheapest check first.
+"""Finds duplicate videos. Neither names nor lengths are evidence: a folder can
+hold thousands of videos of exactly the same length.
 
-1. Same size: compare every byte, stopping at the first difference.
-2. Otherwise the lengths, read from the headers, must agree to 0.25 s.
-3. Only those are looked at: 3 tiny pictures each, 5 more if they agree.
-4. Pairs whose pictures agree get a 10-second sound check, which tells apart
-   videos that show the same still picture over different music.
+The quick scan finds exact copies: files of one size are compared on every
+byte, stopping at the first difference. Nothing else is opened.
 
-Names are never evidence, except a site's own video id at the end of a name,
-and then only when the lengths agree too. What was read is kept in memory
-until the app closes.
+The deep scan also finds the same video in another quality or file type:
+1. One tiny picture per video, 20 seconds in, compared with all others, and a
+   second one of those that look like another video.
+2. Up to 10 pictures of those that still do. What changes between the pictures
+   must match as well, or every video from one fixed camera would count as
+   the same.
+3. Pictures further on, and 10 seconds of sound, for the pairs that are left.
+
+It uses the processor only. What was read is kept in memory until the app
+closes, so a scan that was stopped carries on where it was.
 """
 
-import array
 import itertools
-import math
 import os
 import re
+import time
 
-from ..core.media import find_tool
 from .ff import Runner, reporter, spread
 from .files import read_info, scan_folder
+from .looks import (FIRST, GLANCE_FAR, LATE, MORE, SECOND, SONG_SECONDS, Song, Summary,
+                    compare_frames, first_times, glance_alike, read_frames, read_loudness, same_sound)
 
-LENGTH_TOLERANCE = 0.25
-ID_TOLERANCE = 1.5
+# leaves half of the processor for everything else
 WORKERS = min(6, max(2, (os.cpu_count() or 4) // 2))
 
-_ID_RE = re.compile(r"\[([A-Za-z0-9_-]{8,})\]$")
-_DATE_RE = re.compile(r"(19|20)\d\d(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(\d{4}|\d{6})?$")
-_WORD_RE = re.compile(r"\d+(?:[Ff][Pp][Ss]|[Hh][Zz]|bit|[PpKkx])?|[A-Z]+(?![a-z])|[A-Z]?[a-z]+",
-                      re.ASCII)
 _COPY_RE = re.compile(r"( \(\d+\)| - copy( \(\d+\))?|^copy of .*)$", re.I)
 
 
-def video_id(name):
-    """The video id a file name ends with, or None. Tags people write
-    ([OFFICIAL], [1080p60fps], [20240115]) are not ids: they split into a few
-    long words or numbers, while a real id is a jumble."""
-    m = _ID_RE.search(os.path.splitext(name)[0])
-    if not m:
-        return None
-    tag = m.group(1)
-    if tag.isdigit():
-        return None if _DATE_RE.match(tag) else tag
-    words = _WORD_RE.findall(tag)
-    # YouTube ids are 11 characters, so be less quick to reject those
-    wordy = 3.0 if len(tag) == 11 else 2.2
-    if not words or sum(map(len, words)) / len(words) >= wordy:
-        return None
-    return tag
-
-
 # ---------------------------------------------------------------------- bytes
-FIRST_CHUNK = 64 * 1024
+FIRST_CHUNK = 16 * 1024
 BIG_CHUNK = 8 * 1024 * 1024
 
 
@@ -92,162 +74,46 @@ def same_bytes(paths, on_read=None):
     return done
 
 
-# -------------------------------------------------------------------- pictures
-SIDE = 32
-# Measured on real footage: other videos score below 0.5 on ALIKE. A fixed
-# camera scores up to 1.0 against itself at another moment, so what changes
-# between the frames must match too: copies score above 0.85 on SAME_CHANGE,
-# another moment of the same scene below 0.3.
-ALIKE = 0.8
-SAME_CHANGE = 0.6
-STILL = 0.004           # less change than this between frames: a still picture
-MIN_CONTRAST = 6.0      # flatter frames (black, plain color) say nothing
-FIRST_LOOK = (0.2, 0.5, 0.85)
-SECOND_LOOK = (0.08, 0.31, 0.42, 0.63, 0.75)
-
-
-def _ruler(seconds):
-    """Lengths are grouped into steps so that both files of a pair are looked
-    at in the same places, and each file only once for all its pairs."""
-    return round(1.25 ** math.floor(math.log(max(seconds, 0.5), 1.25) + 1e-9), 3)
-
-
-def _normalized(raw):
-    """Frame with brightness and contrast taken out, or None if it's flat."""
-    mean = sum(raw) / len(raw)
-    vals = array.array("f", (v - mean for v in raw))
-    power = math.sqrt(sum(v * v for v in vals))
-    if power / math.sqrt(len(raw)) < MIN_CONTRAST:
-        return None
-    return array.array("f", (v / power for v in vals))
-
-
-def compare_frames(a, b):
-    """Two lists of frames taken at the same times. "different", "moving"
-    (same footage), "still" (same picture throughout) or "unknown"."""
-    pairs = [(x, y) for x, y in zip(a, b) if x and y]
-    if len(pairs) < 3:
-        return "unknown"
-    if sum(math.sumprod(x, y) for x, y in pairs) / len(pairs) < ALIKE:
-        return "different"
-
-    def changes(frames):
-        mean = [sum(px) / len(frames) for px in zip(*frames)]
-        return [v - m for f in frames for v, m in zip(f, mean)]
-
-    da, db = changes([x for x, _ in pairs]), changes([y for _, y in pairs])
-    ea, eb = math.sumprod(da, da), math.sumprod(db, db)
-    if max(ea, eb) / len(pairs) < STILL:
-        return "still"
-    same = math.sumprod(da, db) >= SAME_CHANGE * math.sqrt(ea * eb)
-    return "moving" if same else "different"
-
-
-def read_frames(run, path, times):
-    """One tiny gray frame per time, from a single ffmpeg run where possible."""
-    size = SIDE * SIDE
-
-    def grab(ts):
-        args, graph = [], ""
-        for i, t in enumerate(ts):
-            args += ["-ss", f"{t:.3f}", "-i", path]
-            graph += (f"[{i}:v:0]trim=end_frame=1,scale={SIDE}:{SIDE}:flags=area,"
-                      f"format=gray,setpts=0,setsar=1[f{i}];")
-        graph += "".join(f"[f{i}]" for i in range(len(ts)))
-        graph += f"vstack={len(ts)}" if len(ts) > 1 else "null"
-        out = run.output([*args, "-filter_complex", graph, "-fps_mode", "passthrough",
-                          "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
-        if len(out) != size * len(ts):
-            return None
-        return [_normalized(out[i * size:(i + 1) * size]) for i in range(len(ts))]
-
-    frames = grab(times)
-    if frames is None and len(times) > 1:       # one bad spot spoils the stack
-        frames = [(grab([t]) or [None])[0] for t in times]
-    return frames or [None] * len(times)
-
-
-# ----------------------------------------------------------------------- sound
-SOUND_SECONDS = 10
-SOUND_RATE = 4000
-SOUND_STEP = 40                 # 10 ms at that rate
-SOUND_BLUR = 5                  # steps averaged, so exact timing matters less
-SOUND_SLACK = 30                # steps two copies may be out of line
-SAME_SOUND = 0.9
-
-
-def read_loudness(run, path, start):
-    """How loud 10 seconds of sound are, every 10 ms."""
-    raw = run.output(["-ss", f"{start:.3f}", "-t", str(SOUND_SECONDS), "-i", path,
-                      "-map", "0:a:0", "-ac", "1", "-ar", str(SOUND_RATE),
-                      "-f", "s16le", "-"])
-    pcm = array.array("h", raw[:len(raw) // 2 * 2])
-    loud = [math.sqrt(math.sumprod(w, w) / SOUND_STEP)
-            for w in (pcm[i:i + SOUND_STEP] for i in range(0, len(pcm) - SOUND_STEP + 1, SOUND_STEP))]
-    return [sum(loud[i:i + SOUND_BLUR]) / SOUND_BLUR for i in range(len(loud) - SOUND_BLUR + 1)]
-
-
-def same_sound(a, b):
-    """True, False, or None when the sound says nothing (silence, a hum)."""
-    slack = SOUND_SLACK
-    n = min(len(a), len(b)) - 2 * slack
-    if n < 100:
-        return None
-
-    def shape(x):
-        m = sum(x) / len(x)
-        d = [v - m for v in x]
-        p = math.sqrt(math.sumprod(d, d))
-        steady = p / math.sqrt(len(x)) < max(20.0, 0.05 * m)
-        return None if steady else [v / p for v in d]
-
-    mid = shape(a[slack:slack + n])
-    if mid is None or shape(b[slack:slack + n]) is None:
-        return None
-    best = 0.0
-    for shift in range(2 * slack + 1):
-        other = shape(b[shift:shift + n])
-        if other:
-            best = max(best, math.sumprod(mid, other))
-    return best >= SAME_SOUND
-
-
 # ------------------------------------------------------------------ the finder
 class Finder:
     """Keeps what it read about each file until the app closes."""
 
     def __init__(self):
-        self._frames = {}       # (file key, ruler) -> {fraction: frame or None}
-        self._sound = {}        # (file key, ruler) -> loudness list
+        self._frames = {}       # file key -> {time: Frame or None}
+        self._sound = {}        # (file key, start) -> loudness list
+        self._songs = {}        # file key -> Song
         self._identical = {}    # tuple of file keys -> lists of identical ones
         self._not_same = set()  # pairs of file keys the user separated
 
     def not_duplicates(self, paths):
         """The user says these are different: don't match them again."""
-        files = [read_info(p) for p in paths if os.path.isfile(p)]
+        files = [read_info(p, header=False) for p in paths if os.path.isfile(p)]
         self._not_same |= {frozenset((a.key, b.key))
                            for a, b in itertools.combinations(files, 2)}
 
-    def scan(self, folders, recursive=True, job=None):
-        """{"groups": [...], "broken": [...], "note": text or None} with
-        MediaFile objects in it. Each group has kind, why, files, keep."""
+    def scan(self, folders, recursive=True, job=None, deep=False):
+        """{"groups": [...], "broken": [...]} with MediaFile objects in it.
+        Each group has kind, why, files, keep. Without `deep` only exact
+        copies are found and no file is opened unless another has its size."""
         say = reporter(job)
-        files = self._collect(folders, recursive, job, say)
-        good = [f for f in files if not f.problem]
+        files = self._collect(folders, recursive, job, say, deep)
         links = Links(self._not_same)
         self._byte_stage([f for f in files if f.size], links, say)
-        self._id_stage(good, links)
-        note = self._look_stage(good, links, job, say)
-        return {"groups": links.groups(files), "note": note,
-                "broken": [f for f in files if f.problem]}
+        if deep:
+            good = [f for f in files if not f.problem]
+            run = Runner(job)
+            self._picture_stage([f for f in good if f.has_video], links, run, job, say)
+            self._song_stage([f for f in good if f.has_audio and not f.has_video],
+                             links, run, job, say)
+        return {"groups": links.groups(files), "broken": [f for f in files if f.problem]}
 
     # .................................................................. steps
-    def _collect(self, folders, recursive, job, say):
+    def _collect(self, folders, recursive, job, say, headers):
         found, seen = [], set()
         for folder in folders:
             for f in scan_folder(folder, recursive,
-                                 lambda d, t: say(10 * d / t, f"Reading {d} of {t} files"),
-                                 lambda: job is not None and job.cancelled):
+                                 lambda d, t: say(5 * d / t, f"Reading {d:,} of {t:,} files"),
+                                 lambda: job is not None and job.cancelled, headers):
                 # the same file reached twice (nested folders, hard links)
                 # is not a duplicate of itself
                 if f.key not in seen:
@@ -274,7 +140,7 @@ class Finder:
                 def on_read(n):
                     nonlocal read
                     read += n
-                    say(10 + 40 * (before + read) / total,
+                    say(5 + 10 * (before + read) / total,
                         "Comparing files of the same size byte by byte")
                 by_path = {f.path: f.key for f in g}
                 split = [[by_path[p] for p in s] for s in same_bytes(list(by_path), on_read)]
@@ -285,91 +151,156 @@ class Finder:
                     links.add(by_key[same[0]], by_key[k], "identical")
             before += g[0].size * len(g)
 
-    def _id_stage(self, files, links):
-        ids = {}
-        for f in files:
-            vid = video_id(f.name)
-            if vid and f.duration:
-                ids.setdefault((vid, f.has_video), []).append(f)
-        for group in ids.values():
-            for a, b in itertools.combinations(group, 2):
-                if abs(a.duration - b.duration) <= ID_TOLERANCE:
-                    links.add(a, b, "same_video", "Same video id and length.")
+    def _picture_stage(self, files, links, run, job, say):
+        # one of each set of identical copies is enough
+        files = list({links.root(f): f for f in files}.values())
+        self._look(run, {f: first_times(f.duration) for f in files}, job, say, 15, 45)
 
-    def _look_stage(self, files, links, job, say):
+        # everyone against everyone, one small number each: 5,000 videos make
+        # 12.5 million comparisons, which take a few seconds
+        say(60, "Comparing the pictures")
+        close = self._neighbours(files, (FIRST, 4.0), job)
+        self._look(run, dict.fromkeys(close, (SECOND,)), job, say, 60, 20)
+        say(80, "Comparing the pictures")
+        close = self._neighbours(close, (FIRST, 4.0, SECOND), job)
+        self._look(run, dict.fromkeys(close, MORE), job, say, 80, 12)
+        summaries = [(f, Summary(self._frames[f.key])) for f in close]
         pairs = []
-        for kind in (True, False):
-            some = sorted((f for f in files if f.duration and f.has_video == kind
-                           and (kind or f.has_audio)), key=lambda f: f.duration)
-            for i, a in enumerate(some):
-                for b in some[i + 1:]:
-                    if b.duration - a.duration > LENGTH_TOLERANCE:
-                        break
-                    if not links.joined(a, b) and not links.separated(a, b):
-                        pairs.append((a, b, _ruler(a.duration)))
-        if not pairs:
-            return None
-        if not find_tool("ffmpeg"):
-            return ("Only identical copies could be found, because the ffmpeg helper "
-                    "program isn't installed.")
-        run = Runner(job)
-        watch = [p for p in pairs if p[0].has_video]
-        listen = [(p, "unknown") for p in pairs if not p[0].has_video]
-        for n, look in enumerate((FIRST_LOOK, SECOND_LOOK)):
-            self._read_all_frames(run, watch, look, job, say, 50 + 25 * n)
-            verdicts = [(p, self._pictures(p)) for p in watch]
-            if look is FIRST_LOOK:      # 3 frames rule out most, but prove nothing
-                watch = [p for p, v in verdicts if v != "different"]
-            else:
-                listen += [(p, v) for p, v in verdicts if v != "different"]
-        self._read_all_sound(run, [p for p, _ in listen], job, say)
-        for (a, b, ruler), picture in listen:
-            sound = None
-            if a.has_audio and b.has_audio:
-                sound = same_sound(self._sound[a.key, ruler], self._sound[b.key, ruler])
-            if picture == "moving" and sound is False:
-                links.add(a, b, "maybe", "Same pictures and length, but the sound differs.")
-            elif picture == "moving":
-                links.add(a, b, "same_video", "Same pictures and length.")
-            elif picture == "still" and sound:
-                links.add(a, b, "same_video", "Same picture, sound and length.")
-            elif picture == "still" and sound is None:
-                links.add(a, b, "maybe", "Same length and the same still picture.")
-            elif picture == "unknown" and sound:
-                links.add(a, b, "same_video", "Same sound and length.")
-        return None
+        for i, (a, sa) in enumerate(summaries):
+            if job and i % 50 == 0:
+                job.check()
+            for b, sb in summaries[i + 1:]:
+                if sa.close(sb) and not links.joined(a, b) and not links.separated(a, b):
+                    if self._pictures(a, b) != "different":
+                        pairs.append((a, b))
+        self._look(run, {f: MORE + LATE for p in pairs for f in p}, job, say, 92, 3)
+        pairs = [(a, b, v) for a, b in pairs if (v := self._pictures(a, b)) != "different"]
+        self._listen(run, pairs, job, say)
+        for a, b, picture in pairs:
+            self._judge(a, b, picture, links)
 
-    def _read_all_frames(self, run, pairs, look, job, say, base):
+    def _neighbours(self, files, times, job):
+        """Files that look like at least one other at all of these times they
+        share, and those that were too dark or plain there to tell."""
+        frames = [{t: have[t] for t in times if t in have}
+                  for have in (self._frames[f.key] for f in files)]
+        out = {i for i, have in enumerate(frames) if not any(have.values())}
+        for n, t in enumerate(times):
+            some = [(have[t].bits, i) for i, have in enumerate(frames) if have.get(t)]
+            bits = [b for b, _ in some]
+            for k, (x, i) in enumerate(some):
+                if job and k % 100 == 0:
+                    job.check()
+                mine = frames[i]
+                for j in [some[k + 1 + d][1] for d, y in enumerate(bits[k + 1:])
+                          if (x ^ y).bit_count() <= GLANCE_FAR]:
+                    if i in out and j in out:
+                        continue
+                    other = frames[j]
+                    if any(mine.get(u) and other.get(u) for u in times[:n]):
+                        continue            # this pair was judged at an earlier time
+                    if all(glance_alike(mine[u], other[u]) for u in times
+                           if u in mine and u in other):
+                        out |= {i, j}
+        return [files[i] for i in sorted(out)]
+
+    def _look(self, run, wanted, job, say, base, share):
+        """Reads the frames that are still missing. wanted: {file: times}."""
+        todo = {}
+        for f, times in wanted.items():
+            have = self._frames.setdefault(f.key, {})
+            missing = [t for t in times if t not in have
+                       and (f.duration is None or t < f.duration - 0.3)]
+            if missing:
+                todo[f.key] = (f, missing)
+        start = time.monotonic()
+
+        def read(key):
+            f, times = todo[key]
+            # kept at once, so that a stopped scan carries on where it was
+            self._frames[key].update(zip(times, read_frames(run, f.path, times)))
+
+        def step(done, total):
+            text = f"Looking at {done:,} of {total:,} videos"
+            spent = time.monotonic() - start
+            if spent > 10 and total - done > 20:
+                text += f", {_about(spent / done * (total - done))} left"
+            say(base + share * done / total, text)
+        spread(job, read, todo, WORKERS, step)
+
+    def _pictures(self, a, b):
+        return compare_frames(self._frames[a.key], self._frames[b.key])
+
+    @staticmethod
+    def _listen_at(a, b):
+        return 20.0 if min(a.duration or 0, b.duration or 0) > 32 else 1.0
+
+    def _listen(self, run, pairs, job, say):
         need = {}
-        for a, b, ruler in pairs:
-            for f in (a, b):
-                have = self._frames.setdefault((f.key, ruler), {})
-                if look[0] not in have:
-                    need[f.key, ruler] = f
-
-        def read(k):
-            return read_frames(run, need[k].path, [x * k[1] for x in look])
-
-        got = spread(job, read, need, WORKERS, lambda d, t: say(
-            base + 22 * d / t, f"Looking at {d} of {t} videos"))
-        for k, frames in got.items():
-            self._frames[k].update(zip(look, frames))
-
-    def _read_all_sound(self, run, pairs, job, say):
-        need = {}
-        for a, b, ruler in pairs:
+        for a, b, _ in pairs:
             if a.has_audio and b.has_audio:
-                need.update({(f.key, ruler): f for f in (a, b)
-                             if (f.key, ruler) not in self._sound})
+                at = self._listen_at(a, b)
+                need.update({(f.key, at): f for f in (a, b) if (f.key, at) not in self._sound})
         self._sound.update(spread(
-            job, lambda k: read_loudness(run, need[k].path, 0.25 * k[1]), need, WORKERS,
-            lambda d, t: say(95 + 5 * d / t, f"Listening to {d} of {t} files")))
+            job, lambda k: read_loudness(run, need[k].path, k[1]), need, WORKERS,
+            lambda d, t: say(95 + 2 * d / t, f"Listening to {d:,} of {t:,} videos")))
 
-    def _pictures(self, pair):
-        a, b, ruler = pair
-        fa, fb = self._frames[a.key, ruler], self._frames[b.key, ruler]
-        times = sorted(fa.keys() & fb.keys())
-        return compare_frames([fa[t] for t in times], [fb[t] for t in times])
+    def _judge(self, a, b, picture, links):
+        sound = None
+        if a.has_audio and b.has_audio:
+            at = self._listen_at(a, b)
+            sound = same_sound(self._sound[a.key, at], self._sound[b.key, at])
+        if picture == "moving":
+            if sound is False:
+                links.add(a, b, "maybe", "Same pictures, but the sound differs.")
+            else:
+                _add_same(links, a, b, "Same pictures.")
+        elif sound:
+            _add_same(links, a, b, "Same picture and sound." if picture == "still" else "Same sound.")
+        elif picture == "still" and sound is None:
+            links.add(a, b, "maybe", "The same still picture.")
+
+    def _song_stage(self, files, links, run, job, say):
+        files = list({links.root(f): f for f in files}.values())
+        if len(files) < 2:
+            return
+
+        def read(f):
+            self._songs[f.key] = Song(read_loudness(run, f.path, 0.5, SONG_SECONDS))
+
+        spread(job, lambda k: read(todo[k]),
+               todo := {f.key: f for f in files if f.key not in self._songs}, WORKERS,
+               lambda d, t: say(97 + 3 * d / t, f"Listening to {d:,} of {t:,} sound files"))
+        songs = [(f, self._songs[f.key]) for f in files]
+        for i, (a, x) in enumerate(songs):
+            if job and i % 50 == 0:
+                job.check()
+            for b, y in songs[i + 1:]:
+                if x.close(y) and not links.joined(a, b) and same_sound(x.loud, y.loud):
+                    _add_same(links, a, b, "Same sound.")
+
+
+def _add_same(links, a, b, why):
+    """Equal lengths prove nothing, but very different ones are worth a look
+    before anyone throws the shorter one away."""
+    x, y = sorted((a.duration or 0, b.duration or 0))
+    if x and y - x > max(2.0, 0.02 * y):
+        links.add(a, b, "maybe", f"The start is the same, but one is longer "
+                                 f"({_clock(x)} and {_clock(y)}).")
+    else:
+        links.add(a, b, "same_video", why)
+
+
+def _clock(seconds):
+    m, s = divmod(round(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
+
+
+def _about(seconds):
+    if seconds < 90:
+        return "about a minute"
+    return f"about {round(seconds / 60)} minutes"
 
 
 # ---------------------------------------------------------------------- groups
@@ -380,6 +311,9 @@ class Links:
         self._not_same = not_same
         self._parent = {}
         self._pairs = []        # (a, b, kind, why)
+
+    def root(self, f):
+        return self._root(f.key)
 
     def separated(self, a, b):
         return frozenset((a.key, b.key)) in self._not_same

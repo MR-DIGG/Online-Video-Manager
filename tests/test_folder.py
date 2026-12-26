@@ -17,7 +17,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from ovm.core import App, UserError  # noqa: E402
 from ovm.folder import browse, change, register  # noqa: E402
 from ovm.folder.files import read_info, scan_folder  # noqa: E402
-from ovm.folder.match import Finder, same_bytes, video_id  # noqa: E402
+from ovm.folder.match import Finder, same_bytes  # noqa: E402
+from ovm.folder.status import folder_pattern  # noqa: E402
 from ovm.util import Settings  # noqa: E402
 
 ffmpeg = pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")),
@@ -117,19 +118,12 @@ def test_identical_copies(tmp_path):
     assert finder.scan([str(tmp_path)])["groups"] == []
 
 
-def test_video_id_needs_the_same_length(tmp_path):
-    tiny_mp4(tmp_path / "Old [dQw4w9WgXcQ].mp4", 100, b"1" * 10)
-    tiny_mp4(tmp_path / "New [dQw4w9WgXcQ].mp4", 100.6, b"2" * 20)
-    tiny_mp4(tmp_path / "Part [dQw4w9WgXcQ].mp4", 20, b"3" * 30)
-    group, = Finder().scan([str(tmp_path)])["groups"]
-    assert group["kind"] == "same_video"
-    assert {f.name[:3] for f in group["files"]} == {"Old", "New"}
-
-
-def test_video_id():
-    assert video_id("Me [LIVE NOW] [dQw4w9WgXcQ].webm") == "dQw4w9WgXcQ"
-    for name in ("A [1080p60fps].mp4", "Day [20240115].mp4", "C [Official-Video].mp4"):
-        assert video_id(name) is None
+def test_same_length_and_name_prove_nothing(tmp_path, monkeypatch):
+    """The quick scan doesn't even open files that differ in size."""
+    for i in range(30):
+        tiny_mp4(tmp_path / f"Clip [dQw4w9WgXcQ] {i}.mp4", 60, b"x" * i)
+    monkeypatch.setattr("builtins.open", None)
+    assert Finder().scan([str(tmp_path)])["groups"] == []
 
 
 # ------------------------------------------------------------------- browsing
@@ -149,6 +143,41 @@ def test_list(app, tmp_path):
     assert out["files"][1]["duration"] == 7 and out["files"][0]["media"] is None
     with pytest.raises(UserError):
         app.call("folder.list", {"path": str(tmp_path / "gone")})
+
+
+# --------------------------------------------------------------------- states
+def test_folder_pattern():
+    old = [f"Beach #{n:03}.mp4" for n in range(1, 41)]
+    raw = [f"Some title {n} [x{n}y].mp4" for n in range(60)]
+    beach = {"template": "Beach #[number]", "next": 41, "pad": 3}
+    assert folder_pattern(old + raw) == beach
+    assert folder_pattern(old + raw, "Other [number]") == beach     # nothing here follows it
+    assert folder_pattern(old, "beach #[increment]")["next"] == 41
+    assert folder_pattern(raw) is None
+    assert folder_pattern(raw, "New [number]") == {"template": "New [number]", "next": 1, "pad": 0}
+
+
+def test_states(app, tmp_path):
+    for n in range(1, 13):
+        os.utime(tiny_mp4(tmp_path / f"Trip {n}.mp4", 5), (1e9, 1e9))
+    app.call("folder.list", {"path": str(tmp_path)})
+    raw = tiny_mp4(tmp_path / "raw title.mp4", 5)
+    (tmp_path / "half.mp4").write_bytes(b"")
+    (tmp_path / "notes.txt").write_text("x")
+
+    def state(name):
+        out = app.call("folder.list", {"path": str(tmp_path)})
+        return next(f["status"] for f in out["files"] if f["name"] == name), out
+    status, out = state("raw title.mp4")
+    assert status == ["landed", "new", "rename"]
+    assert out["counts"]["rename"] == 2 and out["counts"]["unfinished"] == 1
+    assert out["pattern"] == {"template": "Trip [number]", "next": 13, "pad": 0}
+    assert state("notes.txt")[0] == []
+    item, = app.call("folder.rename_preview", {"paths": [raw], "template": "Trip [number]", "start": None})
+    assert item["new"] == "Trip 13.mp4"
+    app.call("folder.rename", {"items": [item]})
+    status, out = state("Trip 13.mp4")
+    assert status == ["new"] and out["counts"]["sorted"] == 1       # the others landed just now
 
 
 # ------------------------------------------------------------------- renaming
@@ -230,6 +259,36 @@ def test_recycle(app, tmp_path):
     assert not os.path.exists(a) and tmp_path.is_dir()
 
 
+def test_recycling_copies_checks_again(app, tmp_path):
+    """Names were swapped after the scan: the unique video must stay."""
+    for n, data in (("clip 1", b"same"), ("clip 2", b"same"), ("a unique", b"aaaa"), ("b unique", b"bbbb")):
+        os.utime(tiny_mp4(tmp_path / f"{n}.mp4", 5, data), (1e9, 1e9))     # equal size and date
+
+    def scan():
+        g, = finish(app.call("folder.scan", {"folders": [str(tmp_path)]}))["groups"]
+        extras = [f for f in g["files"] if f["path"] != g["keep"]]
+        return {"kind": g["kind"], "keep": g["files"][0], "extras": extras}
+
+    group = scan()
+    assert app.call("folder.changed_files", {"files": [group["keep"], *group["extras"]]}) == []
+    items = app.call("folder.rename_preview", {"paths": [str(p) for p in tmp_path.iterdir()],
+                                               "template": "clip [number]"})
+    assert app.call("folder.rename", {"items": items})["done"] == 4
+    out = finish(app.call("folder.recycle_copies", {"groups": [group]}))
+    assert out["done"] == [] and len(out["failed"]) == 1
+    assert app.call("folder.changed_files", {"files": group["extras"]}) == [group["extras"][0]["path"]]
+
+    group = scan()
+    os.rename(group["keep"]["path"], tmp_path / "moved.mp4")               # the copy to keep is gone
+    assert finish(app.call("folder.recycle_copies", {"groups": [group]}))["done"] == []
+    os.rename(tmp_path / "moved.mp4", group["keep"]["path"])
+    itself = {**group, "extras": [group["keep"]]}
+    assert finish(app.call("folder.recycle_copies", {"groups": [itself]}))["done"] == []
+    assert len(names(tmp_path)) == 4
+    out = finish(app.call("folder.recycle_copies", {"groups": [group]}))
+    assert out["done"] == [group["extras"][0]["path"]]
+
+
 # --------------------------------------------------- with real, made-up videos
 def make(path, *args):
     subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args), str(path)], check=True)
@@ -258,12 +317,27 @@ def videos(tmp_path_factory):
 
 @ffmpeg
 def test_finds_the_same_video_in_other_forms(app, videos):
-    out = finish(app.call("folder.scan", {"folders": [str(videos)]}))
+    out = finish(app.call("folder.scan", {"folders": [str(videos)], "deep": True}))
     assert out["note"] is None and out["broken"] == []
     group, = out["groups"]
     assert group["kind"] == "same_video"
     assert {f["name"] for f in group["files"]} == {"a.mp4", "a copy.mkv", "a small.webm"}
     assert not group["keep"].endswith("a small.webm")
+
+
+@ffmpeg
+def test_one_camera_is_not_one_video(videos, tmp_path):
+    """Two moments of the same scene, equally long: a moving box on one fixed
+    background. A copy of one in lower quality is still found."""
+    for name, start in (("one", 0), ("two", 37)):
+        make(tmp_path / f"{name}.mp4", "-f", "lavfi", "-i", "smptebars=s=480x270:r=25", "-f", "lavfi",
+             "-i", "color=white:s=60x60:r=25", "-filter_complex",
+             f"overlay=x='200+190*sin((t+{start})*0.9)':y='100+90*cos((t+{start})*0.37)'", "-t", 40,
+             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p")
+    make(tmp_path / "one low.mp4", "-i", tmp_path / "one.mp4", "-t", 39, "-vf", "scale=160:-2",
+         "-c:v", "libx264", "-crf", 36)
+    group, = Finder().scan([str(tmp_path)], deep=True)["groups"]
+    assert {f.name for f in group["files"]} == {"one.mp4", "one low.mp4"}
 
 
 @ffmpeg

@@ -5,16 +5,19 @@ import re
 import shutil
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from ..core import UserError
 from ..core.media import kind_of
 from .browse import natural
 from .ff import reporter
-from .files import read_info
+from .files import file_key, key_text, read_info
+from .match import same_bytes
 from .trash import send_to_trash
 
-SUBTITLE_RE = re.compile(r"(\.[A-Za-z][A-Za-z-]{1,15})?\.(srt|vtt|ass|ssa|lrc)$", re.I)
+SUBTITLE_EXTS = {".srt", ".vtt", ".ass", ".ssa", ".lrc"}
+LANGUAGE_RE = re.compile(r"\.[A-Za-z][A-Za-z-]{1,15}$")
 TOKEN_RE = re.compile(r"\[(number|increment|name|resolution|length|date)\]", re.I)
 RESERVED = {"con", "prn", "aux", "nul", *(f"{d}{i}" for d in ("com", "lpt") for i in range(1, 10))}
 MAX_NAME = 200
@@ -30,18 +33,35 @@ def free_path(path):
     return path
 
 
-def subtitles_of(path):
-    """[(path, ending)] of subtitle files that belong to a video."""
-    folder, name = os.path.split(path)
-    stem = os.path.splitext(name)[0]
-    out = []
-    try:
-        for other in os.listdir(folder):
-            if other.startswith(stem) and SUBTITLE_RE.fullmatch(other[len(stem):]):
-                out.append((os.path.join(folder, other), other[len(stem):]))
-    except OSError:
-        pass
-    return out
+class Subtitles:
+    """Finds the subtitle files that belong to a video, reading each folder
+    only once."""
+
+    def __init__(self):
+        self._folders = {}
+
+    def of(self, path):
+        """[(path, ending)], such as ("...\\Clip.en.srt", ".en.srt")."""
+        folder, name = os.path.split(path)
+        if folder not in self._folders:
+            self._folders[folder] = self._read(folder)
+        return self._folders[folder].get(os.path.splitext(name)[0], [])
+
+    @staticmethod
+    def _read(folder):
+        found = {}
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return found
+        for name in names:
+            stem, ext = os.path.splitext(name)
+            if ext.lower() not in SUBTITLE_EXTS:
+                continue
+            # "Clip.en.srt" can belong to "Clip" or to "Clip.en"
+            for owner in {stem, LANGUAGE_RE.sub("", stem)}:
+                found.setdefault(owner, []).append((os.path.join(folder, name), name[len(owner):]))
+        return found
 
 
 # ------------------------------------------------------------------- renaming
@@ -78,8 +98,9 @@ def fill_template(template, path, number, pad):
     return new + ext if new else ""
 
 
-def next_number(folder, template):
-    """One more than the highest number the template already has in a folder."""
+def template_pattern(template):
+    """Regular expression for the names a template gives, without extension.
+    Its group 1 is the number, if the template has one."""
     pattern, pos, found = "", 0, False
     for m in TOKEN_RE.finditer(template):
         pattern += re.escape(template[pos:m.start()])
@@ -87,8 +108,12 @@ def next_number(folder, template):
         pattern += r"(\d+)" if numbered and not found else ".*"
         found = found or numbered
         pos = m.end()
-    pattern = re.compile(pattern + re.escape(template[pos:]), re.I)
-    best = 0
+    return re.compile(pattern + re.escape(template[pos:]), re.I | re.S)
+
+
+def next_number(folder, template):
+    """One more than the highest number the template already has in a folder."""
+    pattern, best = template_pattern(template), 0
     try:
         for name in os.listdir(folder):
             m = pattern.fullmatch(os.path.splitext(name)[0])
@@ -155,7 +180,8 @@ class Renamer:
         return bool(self._last)
 
     def rename(self, items):
-        """items: [{path, new}]. All or nothing: a problem changes nothing."""
+        """items: [{path, new}]. All or nothing: a problem changes nothing.
+        "paths" of the answer are the new ones."""
         items = [{"path": os.path.abspath(i["path"]), "new": i["new"], "problem": None}
                  for i in items]
         with self._lock:
@@ -165,7 +191,7 @@ class Renamer:
                     i["problem"] = "That file isn't there any more."
             bad = [i for i in items if i["problem"]]
             if bad:
-                return {"done": 0, "failed": [{"path": i["path"], "message": i["problem"]}
+                return {"done": 0, "paths": [], "failed": [{"path": i["path"], "message": i["problem"]}
                                               for i in bad]}
             moves = [(i["path"], os.path.join(os.path.dirname(i["path"]), i["new"]))
                      for i in items if i["new"] != os.path.basename(i["path"])]
@@ -178,7 +204,8 @@ class Renamer:
                                 "rename_failed", str(exc)) from exc
             if moves:
                 self._last = moves
-            return {"done": sum(kind_of(m[0]) != "other" for m in moves), "failed": []}
+            return {"done": sum(kind_of(m[0]) != "other" for m in moves), "failed": [],
+                    "paths": [new for _, new in moves]}
 
     def undo(self):
         with self._lock:
@@ -203,10 +230,10 @@ class Renamer:
                     "folders": sorted({os.path.dirname(m[0]) for m in back})}
 
     def _with_subtitles(self, moves):
-        extra, used = [], {os.path.normcase(new) for _, new in moves}
+        extra, subtitles, used = [], Subtitles(), {os.path.normcase(new) for _, new in moves}
         for old, new in moves:
             stem = os.path.splitext(new)[0]
-            for sub, ending in subtitles_of(old):
+            for sub, ending in subtitles.of(old):
                 target = stem + ending
                 if not os.path.lexists(target) and os.path.normcase(target) not in used:
                     used.add(os.path.normcase(target))
@@ -266,7 +293,7 @@ def _move_one(src, dst):
 def move(job, paths, to):
     if not os.path.isdir(to):
         raise UserError("That folder doesn't exist.", "no_folder", to)
-    done, failed, say = [], [], reporter(job)
+    done, failed, say, subtitles = [], [], reporter(job), Subtitles()
     for i, p in enumerate(paths):
         say(100 * i / len(paths), f"Moving {i + 1} of {len(paths)}")
         p = os.path.abspath(p)
@@ -275,7 +302,7 @@ def move(job, paths, to):
                 continue
             if not os.path.isfile(p):
                 raise FileNotFoundError(p)
-            subs = subtitles_of(p) if kind_of(p) != "other" else []
+            subs = subtitles.of(p) if kind_of(p) != "other" else []
             target = free_path(os.path.join(to, os.path.basename(p)))
             _move_one(p, target)
             done.append(target)
@@ -300,6 +327,61 @@ def recycle(paths):
         except OSError as exc:
             failed.append({"path": p, "message": _reason(exc)})
     return {"done": done, "failed": failed}
+
+
+def _unchanged(f):
+    """Is this still the file it was at the scan? f: {path, size, mtime, key}."""
+    try:
+        st = os.stat(f["path"])
+    except OSError:
+        return False
+    if f.get("key"):
+        return key_text(file_key(f["path"], st)) == f["key"]
+    return st.st_size == f["size"] and abs(st.st_mtime - f["mtime"]) < 0.001
+
+
+def changed_files(files):
+    with ThreadPoolExecutor(8) as pool:
+        same = list(pool.map(_unchanged, files))
+    return [f["path"] for f, ok in zip(files, same) if not ok]
+
+
+def recycle_copies(job, groups):
+    """groups: [{kind, keep: file, extras: [file]}]. Checks everything again
+    right before recycling, since files may have been renamed, moved or
+    replaced after the scan. A video never goes without its kept copy."""
+    done, failed, say = [], [], reporter(job)
+    total = sum(len(g["extras"]) for g in groups) or 1
+
+    def refuse(f, message):
+        failed.append({"path": f["path"], "message": message})
+
+    for g in groups:
+        keep = g["keep"]
+        for f in g["extras"]:
+            say(100 * (len(done) + len(failed)) / total,
+                f"Checking {len(done) + len(failed) + 1:,} of {total:,}")
+            if not _unchanged(keep):
+                refuse(f, "The copy to keep has changed or is gone, so this one stays. Scan again.")
+            elif not _unchanged(f):
+                refuse(f, "This file has changed since the scan. Scan again.")
+            elif _same_file(keep["path"], f["path"]):
+                refuse(f, "This is the file to keep.")
+            elif g.get("kind") == "identical" and not same_bytes(
+                    [keep["path"], f["path"]], lambda _: job and job.check()):
+                refuse(f, "This file is no longer an exact copy. Scan again.")
+            else:
+                out = recycle([f["path"]])
+                done += out["done"]
+                failed += out["failed"]
+    return {"done": done, "failed": failed}
+
+
+def _same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return True         # can't tell, so nothing is recycled
 
 
 def _reason(exc):

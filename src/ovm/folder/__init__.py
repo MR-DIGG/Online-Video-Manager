@@ -6,9 +6,10 @@ import os
 
 def register(app):
     from ..core import UserError
-    from . import browse, change, edit, match
+    from . import browse, change, edit, match, status
 
     finder, thumbs, renamer = match.Finder(), browse.Thumbs(), change.Renamer()
+    statuses = status.Statuses()
     app.on_close(thumbs.close)
 
     def changed(paths):
@@ -29,7 +30,8 @@ def register(app):
 
     @app.api("folder.list")
     def list_(path, recursive=False):
-        return browse.listing(path, recursive, app.server.media_url)
+        return browse.listing(path, recursive, app.server.media_url, statuses,
+                              app.settings.get("rename_template"))
 
     @app.api("folder.details")
     def details(paths):
@@ -37,9 +39,9 @@ def register(app):
             job, paths, lambda lot: app.emit("folder.details", lot)))
 
     @app.api("folder.scan")
-    def scan(folders, recursive=True):
+    def scan(folders, recursive=True, deep=False):
         def work(job):
-            found = finder.scan(folders, recursive, job)
+            found = finder.scan(folders, recursive, job, deep)
             groups = [{"id": f"g{n}", "kind": g["kind"], "why": g["why"],
                        "files": [as_file(f) for f in g["files"]], "keep": g["keep"].path}
                       for n, g in enumerate(found["groups"], 1)]
@@ -48,7 +50,7 @@ def register(app):
             broken = [{"path": f.path, "why": why[f.problem]} for f in found["broken"]]
             broken += [{"path": p, "why": "A download that never finished."}
                        for p in browse.leftovers(folders, recursive)]
-            return {"groups": groups, "broken": broken, "note": found["note"]}
+            return {"groups": groups, "broken": broken, "note": None}
         for f in folders:
             if not os.path.isdir(f):
                 raise UserError("That folder doesn't exist.", "no_folder", str(f))
@@ -64,6 +66,18 @@ def register(app):
         changed(out["done"])
         return out
 
+    @app.api("folder.recycle_copies")
+    def recycle_copies(groups):
+        def work(job):
+            out = change.recycle_copies(job, groups)
+            changed(out["done"])
+            return out
+        return app.jobs.start("folder.recycle", "Recycling extra copies", work)
+
+    @app.api("folder.changed_files")
+    def changed_files(files):
+        return change.changed_files(files)
+
     @app.api("folder.rename_preview")
     def rename_preview(paths, template, start=1, pad=0, order="name"):
         return change.preview(paths, template, start, pad, order)
@@ -71,6 +85,7 @@ def register(app):
     @app.api("folder.rename")
     def rename(items):
         out = renamer.rename(items)
+        statuses.renamed(out.pop("paths"))
         if out["done"]:
             changed(i["path"] for i in items)
         return out
@@ -90,7 +105,9 @@ def register(app):
     def move(paths, to):
         def work(job):
             try:
-                return change.move(job, paths, to)
+                out = change.move(job, paths, to)
+                statuses.landed(out["done"])
+                return out
             finally:
                 changed([*paths, os.path.join(to, "x")])
         return app.jobs.start("folder.move", "Moving files", work)

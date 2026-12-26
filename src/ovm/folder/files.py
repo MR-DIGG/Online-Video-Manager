@@ -26,7 +26,7 @@ WORKERS = 8
 MAX_HEADER = 256 * 1024 * 1024       # refuse to load a "header" beyond this
 
 
-@dataclass
+@dataclass(eq=False)
 class MediaFile:
     path: str
     name: str
@@ -347,7 +347,8 @@ def _read_header(path, ext, size, quick):
 
 
 # --------------------------------------------------------------- files, folders
-_memory = {}
+_memory = {}            # (extension, file key) -> what the header says
+_by_path = {}           # path -> MediaFile, to list a folder without opening files
 _lock = threading.Lock()
 _FIELDS = ("duration", "width", "height", "has_video", "has_audio", "codec",
            "problem")
@@ -359,9 +360,14 @@ def file_key(path, st):
     return (*who, st.st_size, st.st_mtime_ns)
 
 
-def read_info(path, quick=False):
+def key_text(key):
+    return "-".join(map(str, key))
+
+
+def read_info(path, quick=False, header=True):
     """MediaFile for one file. Raises OSError if it can't be opened. `quick`
-    leaves out what only ffprobe (some 50 ms) could tell."""
+    leaves out what only ffprobe (some 50 ms) could tell; without `header` the
+    file isn't opened, so only its name, size and date are known."""
     path = os.path.abspath(path)
     st = os.stat(path)
     name = os.path.basename(path)
@@ -369,14 +375,24 @@ def read_info(path, quick=False):
     key = file_key(path, st)
     with _lock:
         known = _memory.get((ext, key))
-    if known is None:
+    if known is None and header:
         known = _read_header(path, ext, st.st_size, quick) or {}
         # without ffprobe the answer may be missing only for now
         if known:
             with _lock:
                 _memory[(ext, key)] = known
-    return MediaFile(path, name, ext, st.st_size, st.st_mtime, key,
-                     **{k: known[k] for k in _FIELDS if k in known})
+    info = MediaFile(path, name, ext, st.st_size, st.st_mtime, key,
+                     **{k: known[k] for k in _FIELDS if k in (known or {})})
+    if known:
+        _by_path[path] = info
+    return info
+
+
+def remembered(path, st):
+    """The MediaFile read earlier in this session if the file is unchanged."""
+    info = _by_path.get(path)
+    same = info and info.size == st.st_size and info.mtime == st.st_mtime
+    return info if same else None
 
 
 def is_piece(name):
@@ -408,17 +424,18 @@ def media_paths(folder, recursive=True):
     return out
 
 
-def scan_folder(folder, recursive=True, progress=None, cancelled=None):
+def scan_folder(folder, recursive=True, progress=None, cancelled=None, headers=True):
     """MediaFile for every finished video and sound file in a folder.
     `progress(done, total)` is called from this thread; when `cancelled()`
-    turns true the files read so far are returned."""
+    turns true the files read so far are returned. Without `headers` no file is
+    opened."""
     paths = media_paths(folder, recursive)
 
     def read(path):
         if cancelled and cancelled():
             return None
         try:
-            return read_info(path)
+            return read_info(path, header=headers)
         except OSError:
             return None
 
