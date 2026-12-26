@@ -7,7 +7,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from ..core import UserError
 from ..core.media import find_tool, kill_tree
-from ..util import SUBPROC_FLAGS
+from ..util import IS_WINDOWS, SUBPROC_FLAGS
+
+# other programs go first when the processor is busy
+LOW_PRIORITY = subprocess.BELOW_NORMAL_PRIORITY_CLASS if IS_WINDOWS else 0
 
 
 def need_ffmpeg():
@@ -43,7 +46,7 @@ class Runner:
             if self._stopped:
                 return None
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 creationflags=SUBPROC_FLAGS, **kw)
+                                 creationflags=SUBPROC_FLAGS | LOW_PRIORITY, **kw)
             self._procs.add(p)
             return p
 

@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from ..core import UserError
 from ..core.media import kind_of
 from .ff import Runner, reporter
-from .files import MEDIA_EXTS, SKIP_DIRS, is_piece, read_info
+from .files import MEDIA_EXTS, SKIP_DIRS, is_piece, key_text, read_info, remembered
 
 QUICK_SECONDS = 0.25        # how long a listing may spend on reading headers
 
@@ -27,7 +27,7 @@ def as_file(info, media_url=None):
             "size": info.size, "mtime": info.mtime, "kind": kind_of(info.path),
             "duration": info.duration, "width": info.width or None,
             "height": info.height or None, "codec": info.codec,
-            "has_audio": info.has_audio, "problem": info.problem,
+            "has_audio": info.has_audio, "problem": info.problem, "key": key_text(info.key),
             "media": media_url(info.path) if media_url else None}
 
 
@@ -36,10 +36,10 @@ def _plain_file(path, st, media_url):
     return {"path": path, "name": os.path.basename(path), "folder": os.path.dirname(path),
             "size": st.st_size, "mtime": st.st_mtime, "kind": kind, "duration": None,
             "width": None, "height": None, "codec": None, "has_audio": None,
-            "problem": None, "media": media_url(path) if kind != "other" else None}
+            "problem": None, "key": None, "media": media_url(path) if kind != "other" else None}
 
 
-def listing(path, recursive, media_url):
+def listing(path, recursive, media_url, statuses, template=None):
     path = os.path.abspath(path)
     if not os.path.isdir(path):
         raise UserError("That folder doesn't exist.", "no_folder", path)
@@ -73,20 +73,25 @@ def listing(path, recursive, media_url):
 
     def describe(item):
         p, st = item
-        if os.path.splitext(p)[1].lower() in MEDIA_EXTS and time.monotonic() < stop:
+        if time.monotonic() < stop:
             try:
-                info = read_info(p, quick=True)
-                if info.duration or info.problem:
-                    return as_file(info, media_url)
+                return read_info(p, quick=True)
             except OSError:
                 pass
-        return _plain_file(p, st, media_url)
+        return None
 
-    with ThreadPoolExecutor(8) as pool:
-        out = list(pool.map(describe, files))
+    known = {p: remembered(p, st) for p, st in files}
+    unread = [(p, st) for p, st in files if known[p] is None
+              and os.path.splitext(p)[1].lower() in MEDIA_EXTS]
+    if unread:
+        with ThreadPoolExecutor(8) as pool:
+            known.update(zip((p for p, _ in unread), pool.map(describe, unread)))
+    out = [as_file(info, media_url) if (info := known[p]) and (info.duration or info.problem)
+           else _plain_file(p, st, media_url) for p, st in files]
     parent = os.path.dirname(path)
-    return {"path": path, "parent": parent if parent != path else None,
-            "dirs": dirs, "files": out}
+    counts, patterns = statuses.mark(out, dict(files), template)
+    return {"path": path, "parent": parent if parent != path else None, "dirs": dirs,
+            "files": out, "counts": counts, "pattern": patterns.get(path)}
 
 
 def details(job, paths, send):
