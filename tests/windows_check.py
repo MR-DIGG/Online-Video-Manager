@@ -28,13 +28,13 @@ def check(name, ok, note=""):
         failed.append(name)
 
 
-def wait(test, seconds=20):
+def wait(test, seconds=20, pause=time.sleep):
     end = time.time() + seconds
     while time.time() < end:
         got = test()
         if got:
             return got
-        time.sleep(0.2)
+        pause(0.2)
     return test()
 
 
@@ -55,6 +55,10 @@ def use(p, folder, data, out):
     pages = browser.contexts[0].pages
     page = next(x for x in pages if "/ui/" in x.url)
     page.set_default_timeout(20000)
+
+    def wait(test, seconds=20):         # news about windows only arrives this way
+        return globals()["wait"](test, seconds, lambda s: page.wait_for_timeout(s * 1000))
+
     page.wait_for_selector("body[data-ready]")
     shot = lambda name, on=page: on.screenshot(path=os.path.join(out, name + ".png"))  # noqa: E731
     call = lambda name, args={}: page.evaluate(                                         # noqa: E731
@@ -63,87 +67,103 @@ def use(p, folder, data, out):
     check("old scan cache is gone", bool(wait(
         lambda: not os.path.exists(os.path.join(data, "scan_cache.json")))))
 
-    page.click("nav >> text=Settings")
-    page.click("#settings >> text=Update tools")
-    page.wait_for_selector(".toast", timeout=180000)
-    check("helper programs install", all(t["version"] for t in call("downloads.tools")),
-          page.locator(".toast").first.inner_text())
-    shot("settings")
-    page.locator(".toast .x").first.click()
+    def settings():
+        page.click("nav >> text=Settings")
+        page.click("#settings >> text=Update tools")
+        page.wait_for_selector(".toast", timeout=180000)
+        check("helper programs install", all(t["version"] for t in call("downloads.tools")),
+              page.locator(".toast").first.inner_text())
+        shot("settings")
+        page.locator(".toast .x").first.click()
 
-    page.click("nav >> text=Folder")
-    page.wait_for_selector(".f")
-    check("pictures of the files", wait(lambda: page.evaluate(
-        "() => { const i = [...document.querySelectorAll('.f img')];"
-        " return i.length > 9 && i.slice(0, 6).every(x => x.naturalWidth) }")))
-    shot("folder")
-    page.locator(".f", has_text="Clip 01").click()
-    page.click("#folder .foot >> text=Rename")
-    page.wait_for_selector("dialog td")
-    page.click("dialog .go")
-    check("rename", bool(wait(lambda: not os.path.exists(os.path.join(folder, "Clip 01.mp4")))))
-    page.click("text=Undo rename")
-    check("undo rename", bool(wait(lambda: os.path.exists(os.path.join(folder, "Clip 01.mp4")))))
+    def files():
+        page.click("nav >> text=Folder")
+        page.wait_for_selector(".f")
+        check("pictures of the files", wait(lambda: page.evaluate(
+            "() => { const i = [...document.querySelectorAll('.f img')];"
+            " return i.length > 9 && i.slice(0, 6).every(x => x.naturalWidth) }")))
+        shot("folder")
+        page.locator(".f", has_text="Clip 01").click()
+        page.click("#folder .foot >> text=Rename")
+        page.wait_for_selector("dialog td")
+        page.click("dialog .go")
+        check("rename", bool(wait(lambda: not os.path.exists(os.path.join(folder, "Clip 01.mp4")))))
+        page.click("text=Undo rename")
+        check("undo rename", bool(wait(lambda: os.path.exists(os.path.join(folder, "Clip 01.mp4")))))
 
-    page.click("nav >> text=Clean up")
-    page.click("#cleanup .foot .go")
-    page.wait_for_selector(".pair", timeout=60000)
-    check("only the real copy is found", page.locator(".pair").count() == 1)
-    shot("cleanup")
-    page.click("#cleanup .foot .bad")
-    page.click("dialog .bad")
-    left = lambda: [n for n in os.listdir(folder) if n in ("Clip 03.mp4", "Copy of three.mp4")]  # noqa: E731
-    check("the copy goes to the Recycle Bin", bool(wait(lambda: len(left()) == 1)), str(left()))
+    def copies():
+        page.click("nav >> text=Clean up")
+        page.click("#cleanup .foot .go")
+        page.wait_for_selector(".pair", timeout=60000)
+        check("only the real copy is found", page.locator(".pair").count() == 1)
+        shot("cleanup")
+        page.click("#cleanup .foot .bad")
+        page.click("dialog .bad")
+        left = lambda: [n for n in os.listdir(folder) if n in ("Clip 03.mp4", "Copy of three.mp4")]  # noqa: E731
+        check("the copy goes to the Recycle Bin", bool(wait(lambda: len(left()) == 1)), str(left()))
 
-    page.click("nav >> text=Multiplay")
-    wall = wait(lambda: next((f for f in page.frames if "/multiplay/" in f.url), None))
-    wall.wait_for_selector("#start")
-    n = wait(lambda: wall.evaluate(PLAYING) > 2 and wall.evaluate(PLAYING))
-    check("collage plays", bool(n), f"{n} playing")
-    shot("multiplay")
-    wall.click("#panel >> text=Grid")
-    n = wait(lambda: wall.evaluate(PLAYING) >= 4 and wall.evaluate(PLAYING))
-    time.sleep(3)
-    check("grid plays", wall.evaluate(PLAYING) >= 4, f"{wall.evaluate(PLAYING)} playing")
-    shot("multiplay-grid")
-    began = time.time()
-    call("shell.info")
-    check("the app answers while videos play", time.time() - began < 2, f"{time.time() - began:.2f} s")
-    print("     recording formats:", wall.evaluate(
-        "() => ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/webm;codecs=vp9,opus']"
-        ".filter(t => MediaRecorder.isTypeSupported(t))"), flush=True)
+    def walls():
+        page.click("nav >> text=Multiplay")
+        wall = wait(lambda: next((f for f in page.frames if "/multiplay/" in f.url), None))
+        wall.wait_for_selector("#start")
+        n = wait(lambda: wall.evaluate(PLAYING) > 2 and wall.evaluate(PLAYING))
+        check("collage plays", bool(n), f"{n} playing")
+        shot("multiplay")
+        wall.click("#panel >> text=Grid")
+        n = wait(lambda: wall.evaluate(PLAYING) >= 4 and wall.evaluate(PLAYING))
+        page.wait_for_timeout(3000)
+        check("grid plays", wall.evaluate(PLAYING) >= 4, f"{wall.evaluate(PLAYING)} playing")
+        shot("multiplay-grid")
+        began = time.time()
+        call("shell.info")
+        check("the app answers while videos play", time.time() - began < 2, f"{time.time() - began:.2f} s")
+        print("     recording formats:", wall.evaluate(
+            "() => ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/webm;codecs=vp9,opus']"
+            ".filter(t => MediaRecorder.isTypeSupported(t))"), flush=True)
 
-    full = "() => innerWidth === screen.width && innerHeight === screen.height"
-    before = page.evaluate("() => [innerWidth, innerHeight]")
-    wall.click("#full")
-    check("fullscreen fills the screen", bool(wait(lambda: page.evaluate(full), 6)),
-          str(page.evaluate("() => [innerWidth, innerHeight, screen.width, screen.height]")))
-    check("the menu is hidden", not page.locator("nav").is_visible())
-    shot("fullscreen")
-    wall.press("body", "Escape")
-    check("escape goes back", bool(wait(lambda: page.locator("nav").is_visible()
-          and page.evaluate("() => [innerWidth, innerHeight]") == before, 6)),
-          str(page.evaluate("() => [innerWidth, innerHeight]")))
+        full = "() => innerWidth === screen.width && innerHeight === screen.height"
+        before = page.evaluate("() => [innerWidth, innerHeight]")
+        wall.click("#full")
+        check("fullscreen fills the screen", bool(wait(lambda: page.evaluate(full), 6)),
+              str(page.evaluate("() => [innerWidth, innerHeight, screen.width, screen.height]")))
+        check("the menu is hidden", not page.locator("nav").is_visible())
+        shot("fullscreen")
+        wall.press("body", "Escape")
+        check("escape goes back", bool(wait(lambda: page.locator("nav").is_visible()
+              and page.evaluate("() => [innerWidth, innerHeight]") == before, 6)),
+              str(page.evaluate("() => [innerWidth, innerHeight]")))
 
-    wall.click("#screens")
-    wall.click("#menu >> text=Open a wall on screen 1")
-    extra = wait(lambda: next((x for x in browser.contexts[0].pages if "hand=" in x.url), None))
-    check("another wall opens", bool(extra))
-    if extra:
-        n = wait(lambda: extra.evaluate(PLAYING) > 1 and extra.evaluate(PLAYING))
-        check("the other wall plays", bool(n), f"{n} playing")
-        extra.keyboard.press("Escape")
-        check("escape closes it", bool(wait(lambda: extra.is_closed(), 8)))
-    page.click("nav >> text=Download")
-    check("a hidden wall stops playing", bool(wait(lambda: wall.evaluate(PLAYING) == 0, 5)))
-    page.fill("#download textarea", "http://127.0.0.1:9/nothing.mp4")
-    page.keyboard.press("Enter")
-    page.wait_for_selector("text=The connection failed", timeout=90000)
-    check("a dead link is explained", True)
-    shot("download")
+        wall.click("#screens")
+        wall.click("#menu >> text=Open a wall on screen 1")
+        extra = wait(lambda: next((x for x in browser.contexts[0].pages if "hand=" in x.url), None))
+        check("another wall opens", bool(extra))
+        if extra:
+            n = wait(lambda: extra.evaluate(PLAYING) > 1 and extra.evaluate(PLAYING))
+            check("the other wall plays", bool(n), f"{n} playing")
+            extra.keyboard.press("Escape")
+            check("escape closes it", bool(wait(lambda: extra.is_closed(), 8)))
+
+    def downloading():
+        page.click("nav >> text=Download")
+        wall = next(f for f in page.frames if "/multiplay/" in f.url)
+        check("a hidden wall stops playing", bool(wait(lambda: wall.evaluate(PLAYING) == 0, 5)))
+        page.fill("#download textarea", "http://127.0.0.1:9/nothing.mp4")
+        page.keyboard.press("Enter")
+        page.wait_for_selector("text=The connection failed", timeout=90000)
+        check("a dead link is explained", True)
+        shot("download")
+
+    for part in (settings, files, copies, walls, downloading):
+        try:                            # one broken screen must not hide the others
+            part()
+        except Exception as exc:
+            check(part.__name__, False, str(exc))
+            ImageGrab.grab().save(os.path.join(out, f"failed-{part.__name__}.png"))
+            page.evaluate("() => document.querySelectorAll('dialog').forEach(d => d.close())")
 
 
 def main(exe, out):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     os.makedirs(out, exist_ok=True)
     data = os.path.join(os.environ["LOCALAPPDATA"], "OnlineVideoManager")
     if os.path.exists(os.path.join(data, "settings.json")):
