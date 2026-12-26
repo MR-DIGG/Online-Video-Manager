@@ -259,6 +259,8 @@ class Finder:
             _add_same(links, a, b, "Same picture and sound." if picture == "still" else "Same sound.")
         elif picture == "still" and sound is None:
             links.add(a, b, "maybe", "The same still picture.")
+        elif picture == "unknown" and sound is None:
+            links.add(a, b, "maybe", "Too dark or plain to be sure.")
 
     def _song_stage(self, files, links, run, job, say):
         files = list({links.root(f): f for f in files}.values())

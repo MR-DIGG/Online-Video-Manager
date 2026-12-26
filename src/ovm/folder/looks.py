@@ -13,10 +13,11 @@ SIDE = 32
 MIN_CONTRAST = 6.0      # flatter frames (black, plain color) say nothing
 # Measured on real footage: other videos score below 0.5 on ALIKE. A fixed
 # camera scores up to 1.0 against itself at another moment, so what changes
-# between the frames must match too: copies score above 0.85 on SAME_CHANGE,
-# another moment of the same scene below 0.3.
+# between the frames must match too: copies score 0.92 or more on SAME_CHANGE,
+# another moment of the same scene below 0.82, even if only a second away.
 ALIKE = 0.8
-SAME_CHANGE = 0.6
+SAME_CHANGE = 0.86
+SAME_CHANGE_ALL = 0.75  # the same with the first seconds, where cuts are quick
 STILL = 0.004           # less change than this between frames: a still picture
 GLANCE_ALIKE = 0.75     # the same for a single frame, which may be slightly late
 GLANCE_FAR = 72         # of 256 bits; other videos differ in about 128
@@ -102,15 +103,9 @@ def read_frames(run, path, times):
     return frames or [None] * len(times)
 
 
-def compare_frames(a, b):
-    """Two {time: Frame or None}. "different", "moving" (same footage),
-    "still" (same picture throughout) or "unknown"."""
-    pairs = [(a[t].unit, b[t].unit) for t in sorted(a.keys() & b.keys()) if a[t] and b[t]]
-    if len(pairs) < 3:
-        return "unknown"
-    if sum(math.sumprod(x, y) for x, y in pairs) / len(pairs) < ALIKE:
-        return "different"
-
+def _same_change(pairs):
+    """How alike the changes between frames are (1 is identical), or None if
+    neither video changes."""
     def changes(frames):
         mean = [sum(px) / len(frames) for px in zip(*frames)]
         return [v - m for f in frames for v, m in zip(f, mean)]
@@ -118,9 +113,32 @@ def compare_frames(a, b):
     da, db = changes([x for x, _ in pairs]), changes([y for _, y in pairs])
     ea, eb = math.sumprod(da, da), math.sumprod(db, db)
     if max(ea, eb) / len(pairs) < STILL:
+        return None
+    return math.sumprod(da, db) / math.sqrt(ea * eb or 1)
+
+
+def compare_frames(a, b):
+    """Two {time: Frame or None}. "different", "moving" (same footage),
+    "still" (same picture throughout) or "unknown" (too few pictures)."""
+    times = sorted(a.keys() & b.keys())
+    pairs = [(t, (a[t].unit, b[t].unit)) for t in times if a[t] and b[t]]
+    if len(pairs) < 3:
+        return "unknown"
+    if sum(math.sumprod(*p) for _, p in pairs) / len(pairs) < ALIKE:
+        return "different"
+    everything = _same_change([p for _, p in pairs])
+    if everything is not None and everything < SAME_CHANGE_ALL:
+        return "different"
+    # Many videos of one maker share an opening, so that alone isn't enough.
+    late = [p for t, p in pairs if t >= SECOND]
+    if len(late) < 3:
+        if times[-1] > SECOND:
+            return "unknown"
+        late = [p for _, p in pairs]
+    change = _same_change(late)
+    if change is None:
         return "still"
-    same = math.sumprod(da, db) >= SAME_CHANGE * math.sqrt(ea * eb)
-    return "moving" if same else "different"
+    return "moving" if change >= SAME_CHANGE else "different"
 
 
 class Summary:
