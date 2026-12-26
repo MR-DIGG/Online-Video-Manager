@@ -102,13 +102,15 @@ def next_number(folder, template):
 def preview(paths, template, start=1, pad=0, order="name"):
     """[{path, old, new, problem}] for the videos and sound files among paths.
     `start` None carries on from the highest number in the folder. `order` is
-    name, modified, size, length or given (as listed)."""
+    name, date, size, length or given (as listed)."""
     if not TOKEN_RE.search(template or ""):
         raise UserError("The name needs at least one changing part, such as [number].",
                         "bad_template")
     paths = [os.path.abspath(p) for p in paths if kind_of(p) != "other" and os.path.isfile(p)]
-    keys = {"name": lambda p: natural(os.path.basename(p)), "modified": os.path.getmtime,
+    keys = {"name": lambda p: natural(os.path.basename(p)), "date": os.path.getmtime,
             "size": os.path.getsize, "length": lambda p: read_info(p).duration or 0}
+    if order == "modified":     # what 1.1 saved in its settings
+        order = "date"
     if order in keys:
         paths.sort(key=keys[order])
     if not paths:
