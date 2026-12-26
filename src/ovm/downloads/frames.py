@@ -13,6 +13,7 @@ RUN = 6             # frames after a keyframe that make up one key
 VARIED = 4          # different sizes a key needs, or it's a still picture
 CONFIRM = 12        # frames in a row that have to agree
 EDGE = 5            # frames that may be missing at either end of a whole video
+FEW = 8             # keyframes that are too few to tell files apart by
 TRIED = 20          # files compared in full per stretch
 MAX_HEADER = 64 << 20
 
@@ -182,6 +183,8 @@ def keys(sizes, starts=()):
     """Places to look a stretch of frames up by."""
     if not starts:          # sound: every frame is alike, so let the sizes pick
         starts = [i for i, s in enumerate(sizes) if s % 64 == 7]
+    elif len(starts) < FEW:     # short clips can share their only keyframe
+        starts = sorted({*starts, *(i for i, s in enumerate(sizes) if s % 16 == 7)})
     for i in starts:
         part = tuple(sizes[i + 1:i + 1 + RUN])
         if len(part) == RUN and len(set(part)) >= VARIED:
@@ -228,7 +231,7 @@ class Index:
         have, starts = got
         part = sizes[i + 1:i + 1 + RUN]
         loose = set(starts)     # keyframes may gain or lose a copy of the settings
-        for k in starts or range(len(have)):
+        for k in starts if len(starts) >= FEW else range(len(have)):
             if have[k + 1:k + 1 + RUN] != part:
                 continue
             a, b = max(0, i - k), min(len(sizes), i - k + len(have))    # what overlaps
