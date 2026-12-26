@@ -1,13 +1,15 @@
 """Wrong skips and stuck queues found in the review of matching by content."""
 
+import random
 import shutil
 import time
+from array import array
 
 import pytest
 from test_downloads_compare import ff, form, saved, web  # noqa: F401
 from test_downloads_site import VIDEOS, app, finish, look, media, names, site  # noqa: F401
 
-from ovm.downloads import queue
+from ovm.downloads import frames, queue
 from ovm.downloads.compare import HAVE, NEW, Comparer
 from ovm.downloads.options import VIDEO
 from ovm.folder.files import scan_folder
@@ -82,3 +84,19 @@ def test_a_broken_video_doesnt_hold_up_comparing(app, site, monkeypatch):  # noq
     items = finish(app, 50)
     assert [i["state"] for i in items] == ["done", "failed", "done", "done"], items
     assert items[3]["text"] == "Already here"
+
+
+def test_many_short_clips_with_the_same_opening(monkeypatch):
+    """One keyframe each, and the same first 50 frames in all of them."""
+    r = random.Random(1)
+    opening = [9000] + [r.randrange(200, 2000) for _ in range(49)]
+    clips = {f"{n}.mp4": (array("I", opening + [r.randrange(200, 2000) for _ in range(100)]), [0])
+             for n in range(300)}
+    monkeypatch.setattr(frames, "frame_sizes", lambda path, track: clips.get(path))
+    index = frames.Index(list(clips))
+    assert all(index.look(*got, whole=True) == [path] for path, got in clips.items())
+    # a piece of a stream, where the keyframes aren't known
+    missed = [path for path, got in clips.items() if index.look(got[0][60:]) != [path]]
+    assert len(missed) < 5, missed
+    new = opening + [r.randrange(200, 2000) for _ in range(100)]
+    assert index.look(new, [0], whole=True) == []
