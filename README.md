@@ -9,8 +9,8 @@ A video manager for Windows, in one program.
 - **Folder**: your files with pictures. Rename many at once (with undo), trim,
   join, convert, shrink, take the sound, move, recycle.
 - **Clean up**: finds copies. Files of the same size are compared on every byte;
-  others by exact length and then a quick look at the picture. You choose what
-  goes to the Recycle Bin.
+  others by a quick look at the picture, never by length. You choose what goes
+  to the Recycle Bin.
 - **Multiplay**: many videos at once, in ten layouts, over one or more screens.
 
 It saves its settings and nothing else: no history, lists or logs.

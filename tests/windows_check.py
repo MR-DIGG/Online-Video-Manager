@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 
+import psutil
 from PIL import ImageGrab
 from playwright.sync_api import sync_playwright
 
@@ -50,7 +51,7 @@ def make_videos(folder):
     shutil.copy(os.path.join(folder, "Clip 03.mp4"), os.path.join(folder, "Copy of three.mp4"))
 
 
-def use(p, folder, data, out):
+def use(p, folder, data, out, pid):
     browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{PORT}")
     pages = browser.contexts[0].pages
     page = next(x for x in pages if "/ui/" in x.url)
@@ -159,7 +160,46 @@ def use(p, folder, data, out):
         check("a dead link is explained", "The connection failed" in said, said)
         shot("download")
 
-    for part in (settings, files, copies, walls, downloading):
+    def thousands():
+        """A folder of 5,000 videos and a playlist of 6,000, 1,000 to get."""
+        many = os.path.join(os.path.dirname(folder), "many videos")
+        os.makedirs(many)
+        for i in range(5000):
+            os.link(os.path.join(folder, f"Clip {i % 5 + 4:02}.mp4"), os.path.join(many, f"Video {i + 1:04}.mp4"))
+        page.evaluate("""() => { window.freezes = [];
+            new PerformanceObserver(l => l.getEntries().forEach(e => freezes.push(Math.round(e.duration))))
+                .observe({entryTypes: ['longtask']}) }""")
+        worst = lambda: page.evaluate("() => Math.max(0, ...freezes.splice(0))")        # noqa: E731
+        call("shell.set", {"values": {"workdir": many}})
+        began = time.time()
+        page.click("nav >> text=Folder")
+        ready = wait(lambda: page.locator(".f").count() == 5000, 60)
+        check("a folder of 5,000 opens", ready and time.time() - began < 15,
+              f"{time.time() - began:.1f} s, longest freeze {worst()} ms")
+        for _ in range(40):
+            page.evaluate("() => { document.querySelector('#folder .pad').scrollTop += 500 }")
+            page.wait_for_timeout(50)
+        freeze = worst()
+        check("it scrolls without freezing", freeze < 500, f"longest freeze {freeze} ms")
+        page.click("nav >> text=Download")
+        entries = [{"url": f"https://example.com/{i}", "id": str(i), "site": "x",
+                    "title": f"Playlist video {i}"} for i in range(6000)]
+        began = time.time()
+        call("downloads.add", {"entries": entries, "options": {}})
+        ready = wait(lambda: page.locator(".it").count() >= 6000, 60)
+        freeze = worst()
+        check("a queue of 6,000 appears", ready and freeze < 3000,
+              f"{time.time() - began:.1f} s, longest freeze {freeze} ms")
+        page.wait_for_timeout(3000)
+        tree = [psutil.Process(pid), *psutil.Process(pid).children(recursive=True)]
+        for x in tree:
+            x.cpu_percent()
+        page.wait_for_timeout(5000)
+        busy = sum(x.cpu_percent() for x in tree if x.is_running()) / psutil.cpu_count()
+        memory = sum(x.memory_info().rss for x in tree if x.is_running()) / 2 ** 20
+        check("it rests when nothing happens", busy < 15, f"{busy:.0f}% of the processor, {memory:.0f} MB of memory")
+
+    for part in (settings, files, copies, walls, downloading, thousands):
         try:                            # one broken screen must not hide the others
             part()
         except Exception as exc:
@@ -193,7 +233,7 @@ def main(exe, out):
         if not wait(up, 60):
             sys.exit("the app's window never opened")
         with sync_playwright() as p:
-            use(p, folder, data, out)
+            use(p, folder, data, out, app.pid)
     except BaseException:
         ImageGrab.grab().save(os.path.join(out, "screen-when-it-failed.png"))
         raise

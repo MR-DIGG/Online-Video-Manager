@@ -166,8 +166,8 @@ Screens.download = (() => {
       h('div.grow', {}, h('b.amber.cut', {}, r.title || 'Results'), h('div', {}, isSearch ? plural(r.entries.length, 'result') : counts(r)),
         !choose && h('div.dim', {}, n(r, 'new') ? `The new ones are ${now ? 'downloading' : 'in the queue'}.` : 'Nothing new to download.')),
       get, h('button.x', { title: 'Close', onclick: () => found.replaceChildren() }, '✕')));
-    if (r.entries.length) { card.append(h('div', { style: 'height:9px' }), tabs, list); rows(); draw(); }
-    if (!choose && !n(r, 'probably')) { tabs.hidden = list.hidden = get.hidden = true; card.firstChild.insertBefore(btn('See the list', e => { tabs.hidden = list.hidden = get.hidden = false; e.target.remove(); }, 'q'), get); }
+    if (r.entries.length) { card.append(h('div', { style: 'height:9px' }), tabs, list); if (choose || n(r, 'probably')) rows(); draw(); }
+    if (!choose && !n(r, 'probably')) { tabs.hidden = list.hidden = get.hidden = true; card.firstChild.insertBefore(btn('See the list', e => { tabs.hidden = list.hidden = get.hidden = false; rows(); e.target.remove(); }, 'q'), get); }
     found.replaceChildren(card);
   }
 
@@ -191,24 +191,33 @@ Screens.download = (() => {
         i.state === 'failed' && i.error ? h('div.red.small', {}, i.error.message, i.error.detail && h('details', {}, h('summary', {}, 'Details'), h('pre', {}, i.error.detail))) : (sub => sub && h('div.dim.small.cut', {}, sub))(i.text && i.text !== 'Done' ? i.text : i.group_title),
         i.state === 'running' && h('div.bar' + (i.percent == null ? '.busy' : ''), {}, h('i', i.percent == null ? {} : { style: `width:${i.percent}%` }))),
       h('div', {}, h('div.' + color, {}, STATE[i.state]), h('div.dim.small', {}, bits)), acts);
-    el.dataset.id = i.id;
+    el.dataset.id = i.id; el.dataset.state = i.state; el.dataset.thumb = i.thumb || (i.state === 'done' && i.path) || '';
     return el;
+  }
+  const same = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+  // A new row for an item, with the picture of the old one so it can't flicker.
+  function renew(old, i) {
+    const el = row(i), pic = old.firstChild;
+    if (old.dataset.thumb === el.dataset.thumb) el.firstChild.replaceWith(pic);
+    old.replaceWith(el); els.set(i.id, el);
   }
   function put(i) {
     const k = items.findIndex(x => x.id === i.id);
     if (k < 0) return refresh();
     items[k] = i;
     const old = els.get(i.id), open = old && $('details[open]', old);
-    if (old && !old.contains(document.activeElement) && !open) { const el = row(i); old.replaceWith(el); els.set(i.id, el); }
-    else if (old) { if (old.dataset.state !== i.state) { const el = row(i); old.replaceWith(el); els.set(i.id, el); } }
+    if (old && !old.contains(document.activeElement) && !open) renew(old, i);
+    else if (old && old.dataset.state !== i.state) renew(old, i);
     foot();
   }
   function all(q) {
-    items = q.items; running = q.running; els.clear();
-    const scroll = $('.pad', root).scrollTop;
-    queue.replaceChildren(...(items.length ? items.map(i => { const el = row(i); el.dataset.state = i.state; els.set(i.id, el); return el; })
-      : [h('div.empty', {}, h('b', {}, 'Nothing in the queue'), 'Paste a link above to begin. Playlists only get the videos you don\'t have yet.')]));
-    $('.pad', root).scrollTop = scroll; foot();
+    const before = new Map(items.map(i => [i.id, i]));
+    items = q.items; running = q.running;
+    const now = new Set(items.map(i => i.id)); for (const id of [...els.keys()]) if (!now.has(id)) els.delete(id);
+    for (const i of items) { const el = els.get(i.id); if (!el) els.set(i.id, row(i)); else if (!same(before.get(i.id), i)) renew(el, i); }
+    arrange(queue, items.length ? items.map(i => els.get(i.id))
+      : [h('div.empty', {}, h('b', {}, 'Nothing in the queue'), 'Paste a link above to begin. Playlists only get the videos you don\'t have yet.')]);
+    foot();
   }
   function foot() {
     const c = s => items.filter(i => i.state === s).length;

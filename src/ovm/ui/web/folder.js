@@ -1,7 +1,7 @@
 // Folder screen: browse by picture, pick videos, and rename, move or edit them.
 Screens.folder = (() => {
   const root = $('#folder');
-  let data = { files: [], dirs: [], path: '', parent: null }, view = [], sel = new Set(), last = null, seq = 0, extra = null, loaded = false, dirty = true;
+  let data = { files: [], dirs: [], path: '', parent: null }, view = [], sel = new Set(), looked = 0, last = null, seq = 0, extra = null, loaded = false, dirty = true;
   const els = new Map();
 
   const path = h('input.grow', { type: 'text', spellcheck: false, 'aria-label': 'Folder', onkeydown: e => { if (e.key === 'Enter') setFolder(path.value.trim()); } });
@@ -17,10 +17,13 @@ Screens.folder = (() => {
   const by = { name: (a, b) => names.compare(a.name, b.name), new: (a, b) => b.mtime - a.mtime, old: (a, b) => a.mtime - b.mtime, long: (a, b) => (b.duration || 0) - (a.duration || 0), short: (a, b) => (a.duration ?? 1e9) - (b.duration ?? 1e9), big: (a, b) => b.size - a.size, res: (a, b) => (b.height || 0) - (a.height || 0) };
 
   async function load() {
-    const my = ++seq; dirty = false;
+    const my = ++seq; dirty = false; looked = Date.now();
     try {
       const d = await OVM.call('folder.list', { path: State.workdir, recursive: deep.checked });
       if (my !== seq) return;
+      // Files that didn't change stay the same objects, and keep their tiles.
+      const old = new Map(data.files.map(f => [f.path, f]));
+      d.files = d.files.map(f => { const o = old.get(f.path); return o && o.size === f.size && o.mtime === f.mtime ? Object.assign(o, { media: f.media }) : f; });
       data = d; loaded = true;
       const have = new Set(d.files.map(f => f.path)); sel = new Set([...sel].filter(p => have.has(p)));
       path.value = d.path; draw();
@@ -35,8 +38,9 @@ Screens.folder = (() => {
     const q = find.value.trim().toLowerCase();
     view = data.files.filter(f => (kind.value === 'all' || (kind.value === 'video' ? f.kind === 'video' : f.kind !== 'other')) && (!q || f.name.toLowerCase().includes(q))).sort(by[sort.value]);
     dirs.replaceChildren(...(data.parent ? [btn('▲ Up', () => setFolder(data.parent), 'q s')] : []), ...data.dirs.map(d => btn('▸ ' + d.name, () => setFolder(d.path), 'q s')));
-    els.clear();
-    grid.replaceChildren(...view.map(tile));
+    const now = new Set(view); for (const [p, el] of [...els]) if (!now.has(el.file)) els.delete(p);
+    arrange(grid, view.map(f => els.get(f.path) || tile(f)));
+    for (const f of view) els.get(f.path).classList.toggle('sel', sel.has(f.path));
     if (!view.length && loaded) grid.replaceChildren(h('div.empty', { style: 'grid-column:1/-1' }, h('b', {}, q ? 'No matches' : 'No videos here'), q ? 'Try another search.' : 'Pick another folder, or tick Subfolders.'));
     foot();
   }
@@ -56,7 +60,7 @@ Screens.folder = (() => {
       shot.addEventListener('pointerleave', off);
     }
     el.addEventListener('click', e => pick(f, e)); el.addEventListener('dblclick', guard(() => OVM.call('shell.open_path', { path: f.path })));
-    els.set(f.path, el); return el;
+    el.file = f; els.set(f.path, el); return el;
   }
   function pick(f, e) {
     grid.focus({ preventScroll: true });
@@ -163,8 +167,12 @@ Screens.folder = (() => {
   h('div.foot', {}, play, ren, undo, mov, editBox, del, note));
 
   OVM.on('folder.details', list => { const m = new Map(data.files.map(f => [f.path, f])); for (const d of list) { const f = m.get(d.path); if (f) { Object.assign(f, d); const el = els.get(f.path); if (el) { const len = $('.len', el); len.textContent = clock(f.duration); len.hidden = f.duration == null; el.lastChild.textContent = [size(f.size), f.height && f.height + 'p'].filter(Boolean).join(' · '); } } } });
-  let later;
-  OVM.on('folder.changed', () => { dirty = true; clearTimeout(later); later = setTimeout(() => { if (root.classList.contains('on')) load(); }, 400); });
+  let later = null;
+  OVM.on('folder.changed', () => { 
+    // During a big download this comes with every file: look again now and then.
+    dirty = true; if (later) return;
+    later = setTimeout(() => { later = null; if (dirty && root.classList.contains('on')) load(); }, Math.max(400, looked + 4000 - Date.now()));
+  });
   OVM.on('downloads.item', i => { if (i.state === 'done') dirty = true; });
   return { init() {}, show() { if (dirty) load(); }, folder() { sel.clear(); dirty = true; if (root.classList.contains('on')) load(); } };
 })();

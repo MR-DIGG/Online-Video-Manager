@@ -35,14 +35,14 @@ textarea { resize: none; height: 34px; line-height: 18px; } input[type=checkbox]
 label.c { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .card { background: var(--panel); border: 1px solid var(--border); padding: 13px 15px; margin-top: 13px; }
 .bar { height: 4px; background: var(--line); margin-top: 6px; } .bar i { display: block; height: 100%; width: 0; background: var(--amber); transition: width .2s; }
-.bar.busy i { width: 30%; animation: slide 1.2s infinite alternate ease-in-out; } @keyframes slide { to { margin-left: 70%; } }
+.bar.busy i { width: 30%; animation: slide 1.2s infinite alternate ease-in-out; } @keyframes slide { to { transform: translateX(233%); } }
 @media (prefers-reduced-motion: reduce) { .bar.busy i { animation: none; } }
 .empty { color: var(--dim); text-align: center; padding: 44px 20px; } .empty b { color: var(--amber); display: block; font-size: 15px; margin-bottom: 5px; }
 .opts { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 11px 18px; margin-top: 11px; } .opts > label > span:first-child { display: block; color: var(--dim); margin-bottom: 3px; } .opts select, .opts input[type=text] { width: 100%; }
 
-.it { display: grid; grid-template-columns: 78px minmax(0,1fr) 170px 200px; gap: 13px; align-items: center; padding: 7px 0; border-top: 1px solid var(--line); }
+.it { display: grid; grid-template-columns: 78px minmax(0,1fr) 170px 200px; gap: 13px; align-items: center; padding: 7px 0; border-top: 1px solid var(--line); content-visibility: auto; contain-intrinsic-size: auto 59px; }
 .it.drag { opacity: .4; } .it.over { border-top-color: var(--magenta); }
-.pic { width: 78px; height: 44px; background: var(--field) center/cover no-repeat; } .acts { display: flex; gap: 5px; justify-content: flex-end; flex-wrap: wrap; }
+.pic { width: 78px; height: 44px; background: var(--field); overflow: hidden; } .pic img { display: block; width: 100%; height: 100%; object-fit: cover; } .acts { display: flex; gap: 5px; justify-content: flex-end; flex-wrap: wrap; }
 .found { display: grid; grid-template-columns: 20px 70px minmax(0,1fr) 62px 110px; gap: 11px; align-items: center; padding: 5px 0; border-top: 1px solid var(--line); content-visibility: auto; contain-intrinsic-size: 52px; }
 .found .pic { width: 70px; height: 40px; } .list { max-height: 44vh; overflow: auto; margin-top: 9px; }
 .tabs { display: flex; gap: 5px; } .tabs .b.on { border-color: var(--amber); color: var(--amber); background: var(--raised); }
