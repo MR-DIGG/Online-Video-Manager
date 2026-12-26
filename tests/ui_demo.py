@@ -126,7 +126,8 @@ def demo_downloads(app):
 def demo_folder(app):
     files = [{"path": f"/v/{NAMES[i % 8]} {i}.mp4", "name": f"{NAMES[i % 8]} {i}.mp4", "folder": "/v",
               "size": 1000000 * (i * 37 % 400 + 9), "mtime": 1.79e9 - i * 86400, "kind": "video",
-              "duration": 40.0 + i * 13, "width": [1920, 1280, 640][i % 3], "height": [1080, 720, 360][i % 3], "media": None}
+              "duration": 40.0 + i * 13, "width": [1920, 1280, 640][i % 3], "height": [1080, 720, 360][i % 3], "media": None,
+              "status": [["landed", "rename"], ["new", "rename"], ["rename"], [], [], []][i % 6] if i < 30 else []}
              for i in range(60)]
     done = {"undo": False}
 
@@ -140,7 +141,7 @@ def demo_folder(app):
     app.api("folder.list")(lambda path, recursive=False: {"path": path, "parent": "/", "dirs": [{"name": "Clips", "path": path}], "files": files})
 
     @app.api("folder.scan")
-    def scan(folders, recursive=True):
+    def scan(folders, recursive=True, deep=False):
         def work(job):
             for i in range(10):
                 job.progress(i * 10, f"Checking {i * 6} of 60")

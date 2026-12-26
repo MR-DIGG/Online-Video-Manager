@@ -122,13 +122,17 @@ Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapter
 ### folder
 
 ```
-File {path, name, folder, size, mtime, kind: "video"|"audio"|"other", duration, width, height, media}
+File {path, name, folder, size, mtime, kind: "video"|"audio"|"other", duration, width, height, media, status}
 ```
 
-- `list(path, recursive=False)` → `{path, parent, dirs: [{name,path}], files: [File]}`. Must be quick: leave `width`/`height` null if they'd cost time.
+`status` is a list: `"landed"` (arrived since the app opened), `"new"` (last 24
+hours), `"rename"` (doesn't fit the saved naming pattern), `"unfinished"`. Empty
+or only `new` means sorted in. It is worked out each time and never saved.
+
+- `list(path, recursive=False)` → `{path, parent, dirs: [{name,path}], files: [File], counts, pattern: {template,next,pad} or null}`. Must be quick: leave `width`/`height` null if they'd cost time.
 - `details(paths)` → job; sends event `folder.details` `[{path,duration,width,height,codec}]` as it goes
 - Pictures at `thumb/?path=<path>` (jpeg, held in memory)
-- `scan(folders, recursive)` → job `{groups: [{id, kind: "identical"|"same_video"|"maybe", why, files: [File], keep: path}], broken: [{path, why}], note: text or null}`
+- `scan(folders, recursive, deep=False)` (exact copies; `deep` also finds the same video in another quality, and broken files) → job `{groups: [{id, kind: "identical"|"same_video"|"maybe", why, files: [File], keep: path}], broken: [{path, why}], note: text or null}`
 - `not_duplicates(paths)` (this session only), `recycle(paths)` → `{done, failed: [{path,message}]}`
 - `rename_preview(paths, template, start, pad, order)` → `[{path, old, new, problem}]`;
   `rename(items)` → `{done, failed}`; `undo_rename()`; `can_undo()`

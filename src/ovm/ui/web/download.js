@@ -10,6 +10,7 @@ Screens.download = (() => {
   const found = h('div'), queue = h('div'), note = h('div.note');
   const run = btn('▶ Run batch', guard(() => OVM.call('downloads.start')), 'go');
   const stop = btn('Stop', guard(() => OVM.call('downloads.stop')), 'q');
+  const landedBtn = btn('', () => Screens.folder.only('landed'), 'q', { hidden: true, title: 'Show the finished downloads in the Folder screen' });
   const failedBtn = btn('Retry failed', guard(() => OVM.call('downloads.retry', { ids: items.filter(i => i.state === 'failed').map(i => i.id) })), 'q');
 
   const f = {
@@ -173,7 +174,7 @@ Screens.download = (() => {
 
   // ---------------------------------------------------------------- queue
   const els = new Map();
-  const STATE = { waiting: 'Waiting', running: 'Downloading', paused: 'Paused', done: 'Done', failed: 'Failed' };
+  const STATE = { waiting: 'Waiting', running: 'Downloading', paused: 'Paused', done: 'Just landed', failed: 'Failed' };
   function row(i) {
     const bits = [i.percent != null && (i.state === 'running' || i.state === 'paused') && Math.round(i.percent) + '%', i.state === 'running' && i.speed && size(i.speed) + '/s', i.eta != null && i.state === 'running' && clock(i.eta) + ' left', i.state === 'done' && size(i.size)].filter(Boolean).join(' · ');
     const act = (t, name, cls = 'q s') => btn(t, guard(() => OVM.call('downloads.' + name, { ids: [i.id] })), cls);
@@ -190,7 +191,7 @@ Screens.download = (() => {
       h('div', { style: 'min-width:0' }, h('div.cut', { title: i.url }, i.title || i.url),
         i.state === 'failed' && i.error ? h('div.red.small', {}, i.error.message, i.error.detail && h('details', {}, h('summary', {}, 'Details'), h('pre', {}, i.error.detail))) : (sub => sub && h('div.dim.small.cut', {}, sub))(i.text && i.text !== 'Done' ? i.text : i.group_title),
         i.state === 'running' && h('div.bar' + (i.percent == null ? '.busy' : ''), {}, h('i', i.percent == null ? {} : { style: `width:${i.percent}%` }))),
-      h('div', {}, h('div.' + color, {}, STATE[i.state]), h('div.dim.small', {}, bits)), acts);
+      h('div', {}, h('div.' + color, {}, i.state !== 'done' || (i.path && !/^Already/.test(i.text)) ? STATE[i.state] : i.path || /^Already/.test(i.text) ? 'Already here' : 'Done'), h('div.dim.small', {}, bits)), acts);
     el.dataset.id = i.id; el.dataset.state = i.state; el.dataset.thumb = i.thumb || (i.state === 'done' && i.path) || '';
     return el;
   }
@@ -224,6 +225,7 @@ Screens.download = (() => {
     const speed = items.reduce((a, i) => a + (i.state === 'running' && i.speed || 0), 0);
     run.textContent = `▶ Run batch${c('waiting') ? ` (${c('waiting')})` : ''}`; run.disabled = running || !c('waiting');
     stop.disabled = !running; failedBtn.hidden = !c('failed');
+    const landed = items.filter(i => i.state === 'done' && i.path && !/^Already/.test(i.text)).length; landedBtn.hidden = !landed; landedBtn.textContent = `See ${landed} just landed`;
     $('#navQueue').textContent = c('running') + c('waiting') || '';
     note.textContent = [c('running') && `${c('running')} downloading`, speed && size(speed) + '/s', `saving to ${State.workdir}`].filter(Boolean).join(' · '); note.title = State.workdir;
   }
@@ -245,7 +247,7 @@ Screens.download = (() => {
     h('div.row', {}, box, btn('Add to queue', () => go(false)), btn('Download now', () => go(true), 'go')),
     h('div.row.wrap', { style: 'margin-top:9px' }, preset, btn('Exact quality', exact, 'q', { title: 'Choose among the qualities the site has for this video' }), btn('Options', () => { more.hidden = !more.hidden; }, 'q'), h('span.dim.cut.grow', { id: 'dlFolder' }), btn('Change folder', guard(() => chooseFolder()), 'q')),
     more, found, h('div.card', {}, h('div.row', { style: 'margin-bottom:9px' }, h('h2.grow', {}, 'Queue'), btn('Clear done', guard(() => OVM.call('downloads.clear_done')), 'q s')), queue)),
-  h('div.foot', {}, run, stop, failedBtn, note));
+  h('div.foot', {}, run, stop, failedBtn, landedBtn, note));
 
   OVM.on('downloads.item', put); OVM.on('downloads.queue', all); OVM.on('connected', refresh);
   return {

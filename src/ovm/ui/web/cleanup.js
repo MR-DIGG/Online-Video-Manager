@@ -2,14 +2,14 @@
 Screens.cleanup = (() => {
   const root = $('#cleanup');
   let folders = [], groups = [], keep = new Map(), on = new Set(), scanned = false, job = null;
-  const deep = h('input', { type: 'checkbox', checked: true }), where = h('div.row.wrap'), out = h('div'), note = h('div.note');
+  const deep = h('input', { type: 'checkbox', checked: true }), other = h('input', { type: 'checkbox' }), where = h('div.row.wrap'), out = h('div'), note = h('div.note');
   const scan = btn('▶ Look for duplicates', guard(async () => {
     if (job) { job.cancel(); return; }
     scan.textContent = 'Stop';
     const text = h('div', {}, 'Starting'), bar = h('i'), wrap = h('div.bar.busy', {}, bar);
     out.replaceChildren(h('div.card', {}, text, wrap)); groups = []; foot();
     try {
-      job = OVM.job('folder.scan', { folders, recursive: deep.checked }, j => { text.textContent = j.text; wrap.classList.toggle('busy', j.percent == null); bar.style.width = j.percent == null ? '' : j.percent + '%'; });
+      job = OVM.job('folder.scan', { folders, recursive: deep.checked, deep: other.checked }, j => { text.textContent = j.text; wrap.classList.toggle('busy', j.percent == null); bar.style.width = j.percent == null ? '' : j.percent + '%'; });
       const r = await job.done; scanned = true; groups = r.groups; keep = new Map(groups.map(g => [g.id, g.keep])); on = new Set(groups.filter(g => g.kind === 'identical').map(g => g.id)); draw(r.broken || [], r.note);
     } catch (e) { out.replaceChildren(); start(); throw e; }
     finally { job = null; scan.textContent = scanned ? 'Look again' : '▶ Look for duplicates'; foot(); }
@@ -26,7 +26,7 @@ Screens.cleanup = (() => {
   }), 'bad');
 
   function draw(broken, note) {
-    if (!groups.length) out.replaceChildren(h('div.empty', {}, h('b', {}, 'No duplicates'), 'Every video in these folders is different.'));
+    if (!groups.length) out.replaceChildren(h('div.empty', {}, h('b', {}, 'No duplicates'), other.checked ? 'Every video in these folders is different.' : 'No two files are exactly the same. To find the same video in another quality, tick the slower search above.'));
     else out.replaceChildren(...groups.map(card));
     if (note) out.prepend(h('div.card.amber', {}, note));
     if (broken.length) out.append(h('div.card', {}, h('h2', {}, `${plural(broken.length, 'broken or unfinished file')}`), ...broken.map(b => h('div.row', { style: 'padding:4px 0' }, h('span.cut.grow', { title: b.path }, base(b.path)), h('span.dim', {}, b.why), btn('Show file', guard(() => OVM.call('shell.reveal', { path: b.path })), 'q s')))));
@@ -53,10 +53,10 @@ Screens.cleanup = (() => {
     remove.hidden = !groups.length; remove.disabled = !v.length; remove.textContent = `Recycle ${plural(v.length, 'extra copy', 'extra copies')}`;
     note.textContent = v.length ? `Frees ${size(bytes)}` : groups.length ? 'Tick the groups to clean up' : '';
   }
-  function start() { if (!out.firstChild) out.append(h('div.empty', {}, h('b', {}, 'Find copies you don\'t need'), 'Files of the same size are compared byte by byte. The rest are matched by a quick look at the picture.')); }
+  function start() { if (!out.firstChild) out.append(h('div.empty', {}, h('b', {}, 'Find copies you don\'t need'), 'Files of the same size are compared byte by byte. The slower search also looks at the pictures, to find the same video in another quality.')); }
   function places() {
     where.replaceChildren(...folders.map(f => h('span.b.q', { style: 'cursor:default' }, f, folders.length > 1 && h('button.x', { title: 'Leave out', onclick: () => { folders = folders.filter(x => x !== f); places(); } }, '✕'))),
-      btn('Add a folder', guard(async () => { const p = await OVM.call('shell.pick_folder'); if (p && !folders.includes(p)) { folders.push(p); places(); } }), 'q'), h('label.c', {}, deep, 'Subfolders'));
+      btn('Add a folder', guard(async () => { const p = await OVM.call('shell.pick_folder'); if (p && !folders.includes(p)) { folders.push(p); places(); } }), 'q'), h('label.c', {}, deep, 'Subfolders'), h('label.c', { title: 'Also lists broken files. With thousands of videos this can take many minutes. You can stop it and carry on later.' }, other, 'Also look for other qualities (slower)'));
   }
   root.append(h('div.pad', {}, h('h1', {}, 'Clean up'), where, out), h('div.foot', {}, scan, remove, note));
   return { init() { folders = [State.workdir]; places(); start(); foot(); }, folder() { if (!groups.length && folders.length < 2) { folders = [State.workdir]; places(); } } };
