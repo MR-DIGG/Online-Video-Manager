@@ -196,7 +196,7 @@ def finish(app, timeout=120):
     end = time.time() + timeout
     while time.time() < end:
         q = app.call("downloads.queue")
-        if not q["running"]:
+        if not q["running"] and not any(i["state"] == "running" for i in q["items"]):
             return q["items"]
         time.sleep(0.05)
     raise AssertionError(q)

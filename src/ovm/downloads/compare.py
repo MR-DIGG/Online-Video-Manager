@@ -5,8 +5,8 @@ be equally long. So this compares real bytes, with a few small requests:
 
 - The site has the finished file: look for a local file of exactly the same
   size, then compare pieces from the start, middle and end.
-- The site has pieces, or picture and sound apart: compare the sizes of a
-  stretch of frames with those in the local files (see frames.py).
+- The site has pieces, or picture and sound apart: compare the sizes of the
+  frames, all of them or two stretches, with the local files (see frames.py).
 
 A file saved in another quality, or converted later, can't be recognized."""
 
@@ -66,44 +66,77 @@ def is_file(fmt):
         and str(fmt.get("url") or "").startswith("http")
 
 
+def _spread(count):
+    """Places in a list of pieces, the most telling first: many videos of one
+    maker start and end alike."""
+    return list(dict.fromkeys((count // 2, count * 3 // 4, count // 4, 0, count - 1)))
+
+
 def remote_frames(fmt, track):
-    """(frame sizes, keyframes) of a stretch, or of the whole remote file."""
+    """Yields (frame sizes, keyframes, whole) for stretches of a remote video:
+    one that is the whole video, or two from different places."""
     if fmt.get("fragments"):
-        parts = fmt["fragments"]
-        part = parts[len(parts) // 2]
-        url = part.get("url") or urljoin(fmt.get("fragment_base_url") or fmt["url"], part["path"])
-        return frames.from_fragment(fetch(fmt, 0, STRETCH, url)[0]), ()
-    if "m3u8" in str(fmt.get("protocol")):
-        listing = fetch(fmt, 0, STRETCH)[0].decode("utf-8", "replace")
-        if re.search(r"#EXT-X-KEY:(?!METHOD=NONE)|#EXT-X-BYTERANGE", listing):
-            raise Refused("encrypted or packed pieces")
-        parts = [x.strip() for x in listing.splitlines() if x.strip() and not x.startswith("#")]
-        if not parts:
-            raise Refused("empty list")
-        data = fetch(fmt, 0, STRETCH, urljoin(fmt["url"], parts[len(parts) // 2]))[0]
-        return (frames.from_fragment(data) if "#EXT-X-MAP" in listing or data[4:8] in (b"styp", b"moof")
-                else frames.from_ts(data)), ()
-    head, total = fetch(fmt)
+        urls = [part.get("url") or urljoin(fmt.get("fragment_base_url") or fmt["url"], part["path"])
+                for part in fmt["fragments"]]
+        reads = [(lambda u=urls[n]: frames.from_fragment(fetch(fmt, 0, STRETCH, u)[0]))
+                 for n in _spread(len(urls))]
+    elif "m3u8" in str(fmt.get("protocol")):
+        reads = _playlist(fmt)
+    else:
+        head, total = fetch(fmt)
+        got = _header(fmt, head, total, track)
+        if got:
+            yield (*got, True)
+            return
+        if not total:
+            raise Refused("no frames")
+        reads = [(lambda at=at: frames.from_fragment(fetch(fmt, at, STRETCH)[0]))
+                 for at in dict.fromkeys((total // 2, total * 3 // 4, total // 4, 0))]
+    seen = []
+    for read in reads:
+        got = read()
+        if got and len(got) >= frames.CONFIRM and got not in seen:
+            seen.append(got)
+            yield got, (), False
+            if len(seen) == 2:
+                return
+    if not seen:
+        raise Refused("no frames")
+    yield seen[0], (), True         # there is no more of it than this
+
+
+def _header(fmt, head, total, track):
+    """What an ordinary mp4 lists about all its frames."""
     for kind, a, b in frames.boxes(head):
         if kind == b"moov":
-            if b - a <= len(head) - a or b - a < 4096:
-                moov = head[a:b]
-            else:
-                moov = head[a:] + fetch(fmt, len(head), b - len(head))[0]
-            got = frames.from_moov(moov, track)
-            if got:
-                return got
-            break
+            moov = head[a:b] if b <= len(head) else head[a:] + fetch(fmt, len(head), b - len(head))[0]
+            return frames.from_moov(moov, track)
         if b > len(head) and kind == b"mdat" and total and b < total:   # header at the end
             tail = fetch(fmt, b, min(total - b, frames.MAX_HEADER))[0]
-            got = next((frames.from_moov(tail[x:y], track) for k, x, y in frames.boxes(tail)
-                        if k == b"moov"), None)
-            if got:
-                return got
-            break
-    if total:
-        return frames.from_fragment(fetch(fmt, total // 2, STRETCH)[0]), ()
-    raise Refused("no frames")
+            return next((frames.from_moov(tail[x:y], track) for k, x, y in frames.boxes(tail)
+                         if k == b"moov"), None)
+    return None
+
+
+def _playlist(fmt):
+    listing = fetch(fmt, 0, STRETCH)[0].decode("utf-8", "replace")
+    if re.search(r"#EXT-X-KEY:(?!METHOD=NONE)|#EXT-X-BYTERANGE", listing):
+        raise Refused("encrypted or packed pieces")
+    parts = [x.strip() for x in listing.splitlines() if x.strip() and not x.startswith("#")]
+    if not parts:
+        raise Refused("empty list")
+
+    def read(n, at=0):
+        data = fetch(fmt, at, STRETCH, urljoin(fmt["url"], parts[n]))[0]
+        return frames.from_fragment(data) if "#EXT-X-MAP" in listing \
+            or data[4:8] in (b"styp", b"moof") else frames.from_ts(data)
+    reads = [(lambda n=n: read(n)) for n in _spread(len(parts))]
+    if len(parts) == 1:             # one long piece: also look further in
+        def later():
+            size = fetch(fmt, 0, 1, urljoin(fmt["url"], parts[0]))[1] or 0
+            return read(0, size - STRETCH) if size > STRETCH else None
+        reads.append(later)
+    return reads
 
 
 class Comparer:
@@ -177,11 +210,7 @@ class Comparer:
                 by_bytes = path is not None
                 if not path and (not is_file(fmt) or "none" in (fmt.get("vcodec"), fmt.get("acodec"))
                                  and self.kind == VIDEO or not self.by_bytes):
-                    sizes, starts = remote_frames(fmt, "vide" if self.kind == VIDEO else "soun")
-                    if not sizes or len(sizes) < frames.CONFIRM:
-                        raise Refused("too few frames")
-                    path = next((p for p in self.index().look(sizes, starts)
-                                 if p not in self.claimed), None)
+                    path = self._same_frames(fmt)
                 verdict = NEW
             except Refused:
                 # with a size and no such file, it can't be a plain copy
@@ -202,6 +231,15 @@ class Comparer:
             self.matched += bool(path)
             self.unknown += verdict == UNKNOWN
         return (HAVE, path) if path else (verdict, None)
+
+    def _same_frames(self, fmt):
+        left = None
+        for sizes, starts, whole in remote_frames(fmt, "vide" if self.kind == VIDEO else "soun"):
+            found = self.index().look(sizes, starts, whole)
+            left = [p for p in found if p not in self.claimed and (left is None or p in left)]
+            if not left:
+                return None
+        return left[0]
 
     def _same_file(self, fmt):
         size, head = fmt.get("filesize"), None

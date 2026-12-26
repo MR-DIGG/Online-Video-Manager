@@ -475,8 +475,8 @@ class Sites:
                 "--print", "after_move:OVMF|%(filepath)j"]
         # The details were just fetched, so hand them over instead of asking
         # the site again. yt-dlp falls back to the link if they have run out.
-        if entry.get("number") and not info:
-            cmd += ["--playlist-items", str(entry["number"])]
+        if not info:        # 0: if this is a list after all, take nothing from it yet
+            cmd += ["--playlist-items", str(entry.get("number") or 0)]
         cmd += ["--load-info-json", "-"] if info else ["--", url]
         proc = start(cmd, stdin=bool(info), merge=True)
         control.add(proc)

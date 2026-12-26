@@ -34,7 +34,9 @@ class Hold:
     """A site that needs a rest: nothing is asked of it until `until`."""
 
     def __init__(self):
-        self.until, self.tries, self.pace, self.why = 0, 0, 0, ""
+        self.until, self.tries, self.pace = 0, 0, 0
+        self.row = 0            # connection failures since something last worked
+        self.worked = 0         # when that was
 
 
 def summary(counts):
@@ -61,6 +63,8 @@ class Item:
         self.intent = None          # what a stopped run should become
         self.listed = bool(entry.get("site"))       # came from a list, so it's one video
         self.told = 0
+        self.failed_at = 0          # when the connection last failed on this one
+        self.asked = 0              # times comparing got no answer about it
         self.depth = 0              # lists within lists that led here
 
     def key(self):
@@ -316,7 +320,8 @@ class Queue:
     def _next(self):
         """The next item whose site isn't resting, or how long to wait."""
         now, soonest = time.time(), None
-        for i in self._items:
+        # one that failed goes last, so that it can't hold up the others
+        for i in sorted(self._items, key=lambda i: i.failed_at):
             if i.state != WAITING or self._to_check(i):
                 continue
             c = self._comparers.get(self._place(i.options)) if i.entry.get("compared") else None
@@ -349,7 +354,16 @@ class Queue:
                 if not any(i.state == WAITING and host_of(i) == host for i in self._items):
                     return False
                 hold = self._holds.setdefault(host, Hold())
-                others = []
+                others, now = [], time.time()
+                if code == "network":
+                    hold.row += 1
+                    if item.failed_at and hold.worked > item.failed_at:
+                        return False        # others worked, so it is this video
+                if item.state == RUNNING:
+                    item.failed_at = now
+                if code == "network" and hold.row == 1 and not hold.tries:
+                    item.text = "Trying again later"
+                    return True             # see if another video works first
                 if hold.tries and hold.until > time.time() + 125:
                     return True         # another download has just noticed the same
                 hold.tries += 1
@@ -369,13 +383,19 @@ class Queue:
         self._halt(others, WAITING)
         return True
 
+    def _worked(self, host):
+        with self._lock:
+            hold = self._holds.get(host)
+            if hold:
+                hold.row, hold.worked = 0, time.time()
+                if hold.tries:
+                    hold.tries, hold.until = 0, 0
+
     def _run(self, item):
         try:
             self._download(item)
             state, error = DONE, None
-            hold = self._holds.get(host_of(item))
-            if hold and hold.tries:
-                hold.tries, hold.until = 0, 0
+            self._worked(host_of(item))
         except Cancelled:
             state, error = self._stopped(item)
         except Exception as exc:
@@ -581,6 +601,7 @@ class Queue:
         def each(iid, info):
             control.check()
             item = by_id.pop(iid)
+            self._worked(host_of(item))
             state, path = c.check(item.key()[0], info)
             with self._lock:
                 done["done"] += 1
@@ -602,7 +623,12 @@ class Queue:
         except Cancelled:
             return
         except Exception as exc:
-            if self._rest(batch[0], exc):
+            for item in by_id.values():
+                item.asked += 1
+            # one video that can't be reached doesn't mean that the site can't
+            only_these = getattr(exc, "code", None) == "network" and (
+                len(by_id) < len(batch) or batch[0].asked > 2)
+            if not only_these and self._rest(batch[0], exc):
                 self._tell_queue()
                 return
         with self._lock:        # the site has nothing on these; downloading will say why
