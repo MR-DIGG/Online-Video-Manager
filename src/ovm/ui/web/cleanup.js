@@ -10,7 +10,7 @@ Screens.cleanup = (() => {
     out.replaceChildren(h('div.card', {}, text, wrap)); groups = []; foot();
     try {
       job = OVM.job('folder.scan', { folders, recursive: deep.checked }, j => { text.textContent = j.text; wrap.classList.toggle('busy', j.percent == null); bar.style.width = j.percent == null ? '' : j.percent + '%'; });
-      const r = await job.done; scanned = true; groups = r.groups; keep = new Map(groups.map(g => [g.id, g.keep])); on = new Set(groups.filter(g => g.kind === 'identical').map(g => g.id)); draw(r.broken || []);
+      const r = await job.done; scanned = true; groups = r.groups; keep = new Map(groups.map(g => [g.id, g.keep])); on = new Set(groups.filter(g => g.kind === 'identical').map(g => g.id)); draw(r.broken || [], r.note);
     } catch (e) { out.replaceChildren(); start(); throw e; }
     finally { job = null; scan.textContent = scanned ? 'Look again' : '▶ Look for duplicates'; foot(); }
   }), 'go');
@@ -25,9 +25,10 @@ Screens.cleanup = (() => {
     groups = groups.map(g => ({ ...g, files: g.files.filter(f => !gone.has(f.path)) })).filter(g => g.files.length > 1); draw([]);
   }), 'bad');
 
-  function draw(broken) {
+  function draw(broken, note) {
     if (!groups.length) out.replaceChildren(h('div.empty', {}, h('b', {}, 'No duplicates'), 'Every video in these folders is different.'));
     else out.replaceChildren(...groups.map(card));
+    if (note) out.prepend(h('div.card.amber', {}, note));
     if (broken.length) out.append(h('div.card', {}, h('h2', {}, `${plural(broken.length, 'broken or unfinished file')}`), ...broken.map(b => h('div.row', { style: 'padding:4px 0' }, h('span.cut.grow', { title: b.path }, base(b.path)), h('span.dim', {}, b.why), btn('Show file', guard(() => OVM.call('shell.reveal', { path: b.path })), 'q s')))));
     foot();
   }

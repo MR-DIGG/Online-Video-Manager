@@ -8,6 +8,7 @@
 *.tmp
 *.ini
 settings*
+!src/ovm/ui/web/settings.js
 # build output
 build/
 dist/

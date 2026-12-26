@@ -1,7 +1,7 @@
 // Folder screen: browse by picture, pick videos, and rename, move or edit them.
 Screens.folder = (() => {
   const root = $('#folder');
-  let data = { files: [], dirs: [], path: '', parent: null }, view = [], sel = new Set(), last = null, seq = 0, loaded = false, dirty = true;
+  let data = { files: [], dirs: [], path: '', parent: null }, view = [], sel = new Set(), last = null, seq = 0, extra = null, loaded = false, dirty = true;
   const els = new Map();
 
   const path = h('input.grow', { type: 'text', spellcheck: false, 'aria-label': 'Folder', onkeydown: e => { if (e.key === 'Enter') setFolder(path.value.trim()); } });
@@ -24,6 +24,11 @@ Screens.folder = (() => {
       data = d; loaded = true;
       const have = new Set(d.files.map(f => f.path)); sel = new Set([...sel].filter(p => have.has(p)));
       path.value = d.path; draw();
+      // Lengths that need a slower look (avi, ts, flv) arrive as folder.details
+      if (extra) extra.cancel();
+      const slow = d.files.filter(f => f.duration == null && f.kind !== 'other' && !f.problem).map(f => f.path);
+      extra = slow.length ? OVM.job('folder.details', { paths: slow }) : null;
+      if (extra) extra.done.catch(() => {});
     } catch (e) { if (my === seq) { data = { files: [], dirs: [], path: State.workdir, parent: null }; draw(); oops(e); } }
   }
   function draw() {
@@ -82,20 +87,20 @@ Screens.folder = (() => {
   });
   const move = guard(async () => {
     const c = chosen(), to = await OVM.call('shell.pick_folder', { start: State.workdir }); if (!to) return;
-    result(await OVM.call('folder.move', { paths: c.map(f => f.path), to }), 'moved'); sel.clear(); load();
+    result(await track('Moving files', cb => OVM.job('folder.move', { paths: c.map(f => f.path), to }, cb)).done, 'moved'); sel.clear(); load();
   });
 
   const rename = guard(async () => {
     const files = (sel.size ? chosen() : view).filter(f => f.kind !== 'other'); if (!files.length) return;
     const s = State.info.settings, out = h('div', { style: 'max-height:38vh;overflow:auto;margin-top:12px' });
     const t = h('input', { type: 'text', value: s.rename_template || 'Summer Vacation #[number]', style: 'width:100%' });
-    const start = h('input', { type: 'number', value: s.rename_start ?? 1, min: 0, style: 'width:80px' }), pad = h('input', { type: 'number', value: s.rename_pad ?? 0, min: 0, max: 8, style: 'width:80px' });
+    const start = h('input', { type: 'number', value: s.rename_start ?? (s.rename_template ? '' : 1), min: 0, placeholder: 'next', title: 'Leave empty to carry on from the highest number in the folder', style: 'width:80px' }), pad = h('input', { type: 'number', value: s.rename_pad ?? 0, min: 0, max: 8, style: 'width:80px' });
     const order = h('select', {}, h('option', { value: 'name' }, 'Name'), h('option', { value: 'date' }, 'Date')); order.value = s.rename_order || 'name';
     let plan = [], n = 0, timer;
     const preview = async () => {
       const my = ++n;
       try {
-        const p = await OVM.call('folder.rename_preview', { paths: files.map(f => f.path), template: t.value, start: +start.value || 0, pad: +pad.value || 0, order: order.value });
+        const p = await OVM.call('folder.rename_preview', { paths: files.map(f => f.path), template: t.value, start: start.value === '' ? null : +start.value, pad: +pad.value || 0, order: order.value });
         if (my !== n) return; plan = p;
         out.replaceChildren(h('table', {}, h('tr', {}, h('th', {}, 'Now'), h('th', {}, 'New name')), ...p.slice(0, 300).map(x => h('tr', {}, h('td.dim', {}, x.old), h('td', {}, x.new, x.problem && h('div.red.small', {}, x.problem))))), ...(p.length > 300 ? [h('p.dim', {}, `and ${p.length - 300} more`)] : []));
       } catch (e) { if (my === n) { plan = []; out.replaceChildren(h('p.red', {}, e.message)); } }
@@ -109,7 +114,7 @@ Screens.folder = (() => {
       if (!plan.length) return false;
       if (plan.some(x => x.problem)) { toast('Fix the names marked in red first.', 'bad'); return false; }
       const r = await OVM.call('folder.rename', { items: plan.map(x => ({ path: x.path, new: x.new })) });
-      const values = { rename_template: t.value, rename_start: +start.value || 0, rename_pad: +pad.value || 0, rename_order: order.value };
+      const values = { rename_template: t.value, rename_start: start.value === '' ? null : +start.value, rename_pad: +pad.value || 0, rename_order: order.value };
       State.info.settings = await OVM.call('shell.set', { values });
       result(r, 'renamed'); sel.clear(); load();
     }, 'go']]);
@@ -119,17 +124,18 @@ Screens.folder = (() => {
 
   function edit(action) {
     const c = chosen().filter(f => f.kind !== 'other'), one = c[0]; if (!one) return;
-    const run = (title, options) => track(title, cb => OVM.job('folder.edit', { action, paths: c.map(f => f.path), options }, cb)).done.then(r => { toast(`Done: ${r.paths.map(base).join(', ')}`, 'ok', 7000); load(); }, oops);
+    const run = (title, options) => track(title, cb => OVM.job('folder.edit', { action, paths: c.map(f => f.path), options }, cb)).done.then(r => { if (r.paths.length) toast(`Made ${r.paths.length === 1 ? base(r.paths[0]) : plural(r.paths.length, 'new file')}.`, 'ok', 7000); if (r.failed.length) toast(`${plural(r.failed.length, 'file')} didn't work. ${r.failed[0].message}`, 'bad', 9000); load(); }, oops);
     const pickOne = (label, values) => { const s = h('select', {}, ...values.map(([v, t]) => h('option', { value: v }, t))); return [s, h('label.c', {}, label, s)]; };
     const keep = h('p.dim', {}, 'This makes a new file. The original stays as it is.');
     if (action === 'trim') {
       const a = h('input', { type: 'text', value: '0:00' }), b = h('input', { type: 'text', value: clock(one.duration) });
       const v = one.media && h('video', { src: OVM.url(one.media), controls: true, style: 'width:100%;max-height:42vh;background:#000' });
+      const quick = h('input', { type: 'checkbox' });
       const now = x => btn('Use this moment', () => { if (v) x.value = clock(v.currentTime); }, 'q s');
-      dialog('Trim ' + one.name, [v, h('div.row.wrap', { style: 'margin-top:10px' }, h('label.c', {}, 'From', a), now(a), h('label.c', {}, 'To', b), now(b)), keep], [['Trim', () => {
+      dialog('Trim ' + one.name, [v, h('div.row.wrap', { style: 'margin-top:10px' }, h('label.c', {}, 'From', a), now(a), h('label.c', {}, 'To', b), now(b)), h('p', {}, h('label.c', {}, quick, 'Instant cut with no quality loss (may start slightly early)')), keep], [['Trim', () => {
         const start = seconds(a.value), end = seconds(b.value);
         if (Number.isNaN(start) || Number.isNaN(end) || (end != null && end <= (start || 0))) { toast('Check the times. They look like 1:30, and the end comes after the start.', 'bad'); return false; }
-        run('Trimming', { start: start || 0, end });
+        run('Trimming', { start: start || 0, end, exact: !quick.checked });
       }, 'go']]);
     } else if (action === 'join') {
       const order = [...c], list = h('div'); const redraw = () => list.replaceChildren(...order.map((f, i) => h('div.row', { style: 'padding:3px 0' }, h('span.grow.cut', {}, `${i + 1}. ${f.name}`), btn('▲', () => { if (i) { order.splice(i - 1, 0, order.splice(i, 1)[0]); redraw(); } }, 'q s', { disabled: !i, title: 'Move up' })))); redraw();

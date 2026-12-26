@@ -129,6 +129,7 @@ def demo_folder(app):
                                  f'<stop stop-color="hsl({n},38%,46%)"/><stop offset="1" stop-color="hsl({(n + 60) % 360},35%,18%)"/></linearGradient></defs>'
                                  f'<rect width="160" height="90" fill="url(#g)"/></svg>').encode()
     app.server.route("thumb", thumb)
+    app.api("folder.details")(lambda paths: app.jobs.start("d", "Reading", lambda job: None))
     app.api("folder.list")(lambda path, recursive=False: {"path": path, "parent": "/", "dirs": [{"name": "Clips", "path": path}], "files": files})
 
     @app.api("folder.scan")
@@ -139,7 +140,7 @@ def demo_folder(app):
                 time.sleep(0.05)
             return {"groups": [{"id": "a", "kind": "identical", "why": "Every byte matches", "files": files[0:4:3], "keep": files[0]["path"]},
                                {"id": "b", "kind": "same_video", "why": "Same length and picture", "files": files[4:7], "keep": files[4]["path"]}],
-                    "broken": [{"path": "/v/half.mp4", "why": "Unfinished download"}]}
+                    "broken": [{"path": "/v/half.mp4", "why": "Unfinished download"}], "note": None}
         return app.jobs.start("folder.scan", "Looking", work)
     app.api("folder.not_duplicates")(lambda paths: None)
 
@@ -161,7 +162,7 @@ def demo_folder(app):
         return {"done": items, "failed": []}
     app.api("folder.undo_rename")(lambda: done.update(undo=False) or {"done": [1], "failed": []})
     app.api("folder.can_undo")(lambda: done["undo"])
-    app.api("folder.edit")(lambda action, paths, options: app.jobs.start("e", action, lambda job: time.sleep(0.3) or {"paths": ["/v/new.mp4"]}))
+    app.api("folder.edit")(lambda action, paths, options: app.jobs.start("e", action, lambda job: time.sleep(0.3) or {"paths": ["/v/new.mp4"], "failed": []}))
 
 
 def build(folder):

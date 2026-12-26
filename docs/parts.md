@@ -126,12 +126,12 @@ File {path, name, folder, size, mtime, kind: "video"|"audio"|"other", duration, 
 - `list(path, recursive=False)` → `{path, parent, dirs: [{name,path}], files: [File]}`. Must be quick: leave `width`/`height` null if they'd cost time.
 - `details(paths)` → job; sends event `folder.details` `[{path,duration,width,height,codec}]` as it goes
 - Pictures at `thumb/?path=<path>` (jpeg, held in memory)
-- `scan(folders, recursive)` → job `{groups: [{id, kind: "identical"|"same_video"|"maybe", why, files: [File], keep: path}], broken: [{path, why}]}`
+- `scan(folders, recursive)` → job `{groups: [{id, kind: "identical"|"same_video"|"maybe", why, files: [File], keep: path}], broken: [{path, why}], note: text or null}`
 - `not_duplicates(paths)` (this session only), `recycle(paths)` → `{done, failed: [{path,message}]}`
 - `rename_preview(paths, template, start, pad, order)` → `[{path, old, new, problem}]`;
   `rename(items)` → `{done, failed}`; `undo_rename()`; `can_undo()`
-- `move(paths, to)` → `{done, failed}`
-- `edit(action, paths, options)` → job `{paths}`. Actions: `trim` `{start,end}`, `join`, `convert` `{format}`, `shrink` `{height}`, `extract_audio` `{format}`
+- `move(paths, to)` → job `{done, failed}`
+- `edit(action, paths, options)` → job `{paths, failed}`. Actions: `trim` `{start,end,exact}`, `join`, `convert` `{format}`, `shrink` `{height}`, `extract_audio` `{format}`
 - Event `folder.changed` (folder path) after anything on disk changed
 
 Rename templates use `[number]`, `[name]`, `[date]`, `[length]` and `[resolution]`
