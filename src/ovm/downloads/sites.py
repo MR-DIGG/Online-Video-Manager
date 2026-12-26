@@ -33,6 +33,8 @@ METHOD_NAMES = {PLAIN: "", BROWSER: "browser look", SIGN_IN: "your sign-in",
                 SECOND: "second downloader"}
 INFO_LIFE = 20 * 60         # addresses in a video's details run out after a while
 INFO_KEEP = 40              # details are big, so only the latest are held
+# Once a site says this, asking about the next video only makes it worse
+REFUSED = re.compile(r"not a (?:ro)?bot|HTTP Error 429", re.I)
 GONE = {"[private video]", "[deleted video]", "[unavailable video]"}
 PROGRESS = ("download:OVMP|%(progress.status)s|%(progress.downloaded_bytes)s|"
             "%(progress.total_bytes,progress.total_bytes_estimate)s|"
@@ -169,13 +171,20 @@ class Sites:
             cmd += sign_in_args(sign_in)
         return cmd
 
-    def _json_lines(self, cmd, control, text=None, each=None):
-        """Run yt-dlp and return (its JSON lines, its error output)."""
+    def _json_lines(self, cmd, control, text=None, each=None, give_up=None):
+        """Run yt-dlp and return (its JSON lines, its error output). An error
+        line that matches give_up ends it early."""
         control.check()
         proc = start(cmd, stdin=text is not None)
         control.add(proc)
         errors = []
-        reader = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
+
+        def read_errors():
+            for line in proc.stderr:
+                errors.append(line)
+                if give_up and give_up.search(line):
+                    kill_tree(proc)
+        reader = threading.Thread(target=read_errors, daemon=True)
         reader.start()
         out = []
         try:
@@ -305,7 +314,9 @@ class Sites:
                 seen.add(key)
                 entries.append(e)
         channel = bool(tabs) or bool(re.search(r"youtube\.com/(@|c/|channel/|user/)", url))
-        title = (first.get("channel") if channel else None) or first.get("playlist_title") \
+        name = first.get("playlist_channel") or first.get("playlist_uploader") \
+            or first.get("channel")
+        title = (name if channel else None) or first.get("playlist_title") \
             or first.get("playlist") or first.get("title") or url
         if not url.startswith("ytsearch"):
             for e in entries:
@@ -354,7 +365,8 @@ class Sites:
                 self._json_lines(self.base(method, sign_in)
                                  + ["-j", "--no-playlist", "--ignore-errors",
                                     "--ignore-no-formats-error", "-a", "-"], control,
-                                 text="".join(e["url"] + "\n" for _, e in chunk), each=each)
+                                 text="".join(e["url"] + "\n" for _, e in chunk), each=each,
+                                 give_up=REFUSED)
             except (Cancelled, UserError, OSError) as exc:
                 problems.append(exc)
                 control.stop() if isinstance(exc, Cancelled) else None
