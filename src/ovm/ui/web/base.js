@@ -18,7 +18,17 @@ function h(tag, props, ...kids) {
   return el;
 }
 const btn = (text, onclick, cls = '', props = {}) => h('button.b' + (cls && '.' + cls.replace(/ /g, '.')), { type: 'button', onclick, ...props }, text);
-const picture = url => { const p = h("div.pic"); if (/^(https?:|thumb\/)/.test(url || "")) { const i = new Image(); i.src = url.startsWith("thumb/") ? OVM.url(url) : url; p.style.backgroundImage = `url("${i.src.replace(/["\\()]/g, c => "%" + c.charCodeAt(0).toString(16))}")`; } return p; };
+// A small picture. It is only fetched once it scrolls into view.
+const picture = url => h('div.pic', {}, /^(https?:|thumb\/)/.test(url || '') && h('img', { loading: 'lazy', decoding: 'async', alt: '', draggable: false, referrerPolicy: 'no-referrer', src: url.startsWith('thumb/') ? OVM.url(url) : url, onerror: e => e.target.remove() }));
+
+// Make box hold exactly these elements in this order, touching only what
+// changed, so that lists of thousands stay smooth and keep their place.
+function arrange(box, els) {
+  const want = new Set(els);
+  for (const el of [...box.children]) if (!want.has(el)) el.remove();
+  let at = box.firstChild;
+  for (const el of els) { if (el === at) at = at.nextSibling; else box.insertBefore(el, at); }
+}
 
 const plural = (n, one, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 function size(n) {
