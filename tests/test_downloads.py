@@ -3,7 +3,6 @@
 import hashlib
 import io
 import os
-import random
 import sys
 import zipfile
 from types import SimpleNamespace
@@ -15,107 +14,40 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from ovm.core import UserError  # noqa: E402
 from ovm.downloads import choices, have, tools  # noqa: E402
 from ovm.downloads.failures import explain  # noqa: E402
-from ovm.downloads.have import HAVE, NEW, PROBABLY, match  # noqa: E402
+from ovm.downloads.have import CHECK, HAVE, NEW, PROBABLY, match  # noqa: E402
 from ovm.downloads.options import (AUDIO, Options, download_args,  # noqa: E402
                                    name_template, safe_name)
 from ovm.downloads.sites import clean_url  # noqa: E402
 
 
-def entry(vid, title, duration):
-    return {"id": vid, "title": title, "duration": duration, "url": "http://x/" + vid}
+def entry(vid, title):
+    return {"id": vid, "title": title, "url": "http://x/" + vid}
 
 
-def details(seconds, sizes, sound=1_000_000, exact=True):
-    """Like YouTube's: whole seconds, plus the exact length in the address."""
-    q = f"?dur={seconds:.3f}" if exact else ""
-    out = [{"vcodec": "none", "acodec": "a", "filesize": sound, "url": "http://v/a" + q}]
-    for h, size in sizes.items():
-        out.append({"vcodec": "v", "acodec": "none", "width": h * 16 // 9, "height": h,
-                    "filesize": size, "url": "http://v/v" + q})
-    return {"duration": round(seconds), "formats": out}
+def local(name, size=5, **kw):
+    return SimpleNamespace(**dict({"path": "/v/" + name, "size": size, "has_video": True,
+                                   "problem": None}, **kw))
 
 
-def local(name, size, duration, h=1080, **kw):
-    return SimpleNamespace(**dict({"path": "/v/" + name, "size": size, "duration": duration, "height": h,
-                                   "width": h * 16 // 9, "has_video": True, "problem": None}, **kw))
-
-
-def test_the_id_or_the_title_settles_it_without_asking():
-    files = [local("New name [dQw4w9WgXcQ].mp4", 5, 200), local("03 x.mp4", 5, 90.4),
-             local("What： is this？.mkv", 5, 61.2), local("Same title.mp4", 5, 400)]
-    entries = [entry("dQw4w9WgXcQ", "Old name", 212), entry("b", "What: is this?", 61),
-               entry("c", "Same title", 300)]
-    asked = []
-    got = match(entries, files, ask=lambda items: asked.append(items) or {})
-    assert got == [(HAVE, files[0].path), (HAVE, files[2].path), (NEW, None)]
-    assert asked == []
-
-
-def test_renamed_files_are_recognized_by_size():
-    info = details(212.09, {720: 20_000_000, 1080: 50_000_000})
-    ask = lambda items: {n: info for n, _ in items}         # noqa: E731
-    e = [entry("a", "A song", 212)]
-    joined = 51_000_000 + 212 * 400
-    assert match(e, [local("001.mp4", joined, 212.1)], ask=ask)[0][0] == HAVE
-    assert match(e, [local("001.mp4", 21_050_000, 212.1, 720)], ask=ask)[0][0] == HAVE
-    # another video that happens to be as long
-    assert match(e, [local("001.mp4", 80_000_000, 212.1)], ask=ask)[0][0] == NEW
-    assert match(e, [local("001.mp4", joined, 212.6)], ask=ask)[0][0] == NEW
-    # the site's 720p size means nothing for a 1080p file
-    assert match(e, [local("001.mp4", 21_050_000, 212.1)], ask=ask)[0][0] == NEW
-    # a converted copy: right length, a shape the site never had
-    assert match(e, [local("001.mp4", 9_000_000, 212.1, 500)], ask=ask)[0][0] == PROBABLY
-    # the site doesn't answer
-    assert match(e, [local("001.mp4", joined, 212.1)], ask=lambda i: {})[0][0] == PROBABLY
-
-
-def test_a_list_without_lengths_like_youtube_shorts():
-    info = details(31.4, {1080: 9_000_000})
-    ask = lambda items: {n: info for n, _ in items}         # noqa: E731
-    e = [entry("a", "Short", None)]
-    assert match(e, [local("001.mp4", 10_010_000, 31.4)], ask=ask)[0][0] == HAVE
-    assert match(e, [local("001.mp4", 10_010_000, 45)], ask=ask)[0][0] == NEW
-    # every file still has its own id, so there is nothing to ask
-    assert match(e, [local("T [dQw4w9WgXcQ].mp4", 10_010_000, 31.4)], ask=None)[0][0] == NEW
-
-
-def test_each_file_stands_for_one_video():
-    info = details(60.0, {1080: 10_000_000})
-    ask = lambda items: {n: info for n, _ in items}         # noqa: E731
-    es = [entry("a", "One", 60), entry("b", "Two", 60)]
-    got = match(es, [local("1.mp4", 11_020_000, 60.0)], ask=ask)
-    assert sorted(s for s, _ in got) == [HAVE, NEW]
+def test_the_id_or_a_title_nobody_shares_settles_it():
+    files = [local("New name [dQw4w9WgXcQ].mp4"), local("What： is this？.mkv"),
+             local("Holiday clip.mp4"), local("03.mp4")]
+    entries = [entry("dQw4w9WgXcQ", "Old name"), entry("b", "What: is this?"),
+               entry("c", "Holiday clip"), entry("d", "Holiday clip"), entry("e", "Other")]
+    got, left = match(entries, files)
+    assert got == [(HAVE, files[0].path), (HAVE, files[1].path)] + [(CHECK, None)] * 3
+    assert left == files[2:]
+    assert match(entries[4:], files[:0])[0] == [(NEW, None)]
 
 
 def test_sound_and_unfinished_files_dont_stand_for_videos():
-    files = [local("S [abc].mp3", 5, 60, has_video=False),
-             local("S [abc].mp4", 5, 60, problem="unfinished")]
-    assert match([entry("abc", "S", 60)], files)[0][0] == NEW
-    assert match([entry("abc", "S", 60)], files, AUDIO)[0][0] == HAVE
-    assert match([entry("abc", "S", 60)], files, AUDIO, types={".m4a"})[0][0] == NEW
-    broken = [local("S [abc].mp4", 5, None, problem="broken", has_video=False)]
-    assert match([entry("abc", "S", 60)], broken, types={".mp4"})[0][0] == PROBABLY
-
-
-def test_big_folder_of_renamed_videos():
-    """1,500 renamed videos; a playlist with 150 of them and 150 new ones."""
-    rnd = random.Random(4)
-
-    def video():
-        s = min(3000, max(20, rnd.lognormvariate(5.6, 0.6)))
-        q = rnd.lognormvariate(0, 0.5)
-        return s, details(s, {h: int(s * q * r * 125) for h, r in
-                              ((360, 500), (720, 1500), (1080, 3000))}, int(s * 16_000))
-    library = [video() for _ in range(1500)]
-    files = [local(f"{i:04}.mp4", int(v["formats"][3]["filesize"] + v["formats"][0]["filesize"]
-                                      + s * rnd.uniform(60, 510)), s + rnd.uniform(0, 0.05))
-             for i, (s, v) in enumerate(library)]
-    videos = library[:150] + [video() for _ in range(150)]
-    entries = [entry(str(i), f"t{i}", int(s)) for i, (s, _) in enumerate(videos)]
-    got = match(entries, files, ask=lambda items: {n: videos[n][1] for n, _ in items})
-    states = [s for s, _ in got]
-    assert states[:150].count(HAVE) == 150
-    assert states[150:].count(HAVE) <= 3 and states[150:].count(NEW) >= 138
+    files = [local("S [abc].mp3", has_video=False), local("S [abc].mp4", problem="unfinished")]
+    e = [entry("abc", "S")]
+    assert match(e, files)[0][0][0] == NEW
+    assert match(e, files, AUDIO)[0][0][0] == HAVE
+    assert match(e, files, AUDIO, types={".m4a"})[0][0][0] == NEW
+    broken = [local("S [abc].mp4", problem="broken", has_video=False)]
+    assert match(e, broken, types={".mp4"})[0][0][0] == PROBABLY
 
 
 def test_names():
@@ -143,6 +75,7 @@ def test_links():
     ("WARNING: nsig extraction failed\nERROR: [youtube] a: Video unavailable", "removed", None),
     ("ERROR: [youtube] a: Requested format is not available", "tools", "update_tools"),
     ("ERROR: unable to download video data: HTTP Error 403: Forbidden", "blocked", "open_page"),
+    ("ERROR: [youtube] a: Video unavailable. This content isn't available, try again later.", "too_many", "retry"),
     ("ERROR: Unsupported URL: http://x", "unsupported", "open_page"),
     ("ERROR: [youtube] a: Premieres in 3 hours", "not_yet", "retry"),
     ("ERROR: Unable to download webpage: <urlopen error timed out>", "network", "retry"),

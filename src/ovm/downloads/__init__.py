@@ -7,6 +7,7 @@ from .options import PRESETS, Options
 from .queue import Queue
 from .sites import Control, Sites, clean_url
 
+BIG = 200       # from this many videos on, show the list before downloading
 SEARCH = "ytsearch{}:{}"
 
 
@@ -36,7 +37,9 @@ def register(app):
         counts = queue.compare(found, o, control, lambda done, total: job.progress(
             100 * done / total, f"Checking {done} of {total} with the site"))
         return {"kind": kind or found["kind"], "title": found["title"], "url": url,
-                "entries": found["entries"], "counts": counts, "gone": found["gone"]}
+                "entries": found["entries"], "counts": counts, "gone": found["gone"],
+                "incomplete": found["incomplete"],
+                "big": len(found["entries"]) >= BIG}
 
     def _tools(job):
         for name in tools.missing(["yt-dlp"]):
