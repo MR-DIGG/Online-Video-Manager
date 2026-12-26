@@ -56,7 +56,8 @@ def register(app):
 - **Errors:** `raise UserError("Plain sentence.", "code", "technical detail")`.
   Any other exception is shown as "Something went wrong in the app."
 - **Events:** `app.emit("downloads.item", data)` reaches every open page.
-- **Quit:** `app.on_close(fn)`.
+- **Quit:** `app.on_close(fn)`. `app.on_busy(fn)`: return True while quitting
+  would lose work that isn't a job, such as a running download.
 - **Files to a page:** `app.server.media_url(path)` (video, with seeking) or
   `app.server.route("thumb", fn)`. Both give addresses relative to `OVM.base`.
 - **Helpers:** `core.media`: `duration(path)` (reads the header, falls back to
@@ -97,7 +98,8 @@ that need one fail with code `no_window`.
 ```
 Entry  {id, site, url, title, duration, uploader, thumb, live, state: "new"|"have"|"probably", path}
 Item   {id, url, title, thumb, state: "waiting"|"running"|"paused"|"done"|"failed",
-        percent, speed, eta, size, text, error: {code,message,detail,action}|null, path}
+        percent, speed, eta, size, text, error: {code,message,detail,action}|null, path,
+        group, group_title, can_finish, method}
 Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapters, skip_sponsors,
          live_from_start, sign_in: null|"firefox"|<cookies file>, own_folder, limit_rate, embed_thumb}
 ```
@@ -107,7 +109,8 @@ Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapter
 - `formats(url)` → job `{formats: [{id,label,height,ext,size}], subtitles: [{lang,name}]}`
 - `add(entries, options)` → Items. `entries` are Entry objects or plain links.
 - `queue()` → `{items, running}`; `start()`, `stop()`, `pause(ids)`, `resume(ids)`,
-  `retry(ids, options?)`, `remove(ids)`, `reorder(ids)`, `clear_done()`
+  `retry(ids, options?)`, `remove(ids)`, `reorder(ids)`, `clear_done()`,
+  `finish(ids)` (stop a live recording and keep it)
 - `presets()` → `[{id,label}]`
 - `tools()` → `[{id,name,version,why}]`; `update_tools()` → job
 - Events: `downloads.item` (Item), `downloads.queue` (same as `queue()`)
@@ -131,15 +134,16 @@ File {path, name, folder, size, mtime, kind: "video"|"audio"|"other", duration, 
 - `edit(action, paths, options)` → job `{paths}`. Actions: `trim` `{start,end}`, `join`, `convert` `{format}`, `shrink` `{height}`, `extract_audio` `{format}`
 - Event `folder.changed` (folder path) after anything on disk changed
 
-For repeat playlists, Folder tools also gives Downloads a Python function in
-`folder/match.py`:
+Rename templates use `[number]`, `[name]`, `[date]`, `[length]` and `[resolution]`
+(`[increment]` from 1.1 still means `[number]`). `order` is `"name"` or `"date"`.
+
+For repeat playlists, Downloads decides new / have / probably in
+`downloads/have.py`. It reads the local files with `folder/files.py`:
 
 ```python
-def match_entries(entries, folder, sizes=None, job=None):
-    """Compare Entry dicts with the files in folder and its subfolders. Returns
-    a list as long as entries: (state, path or None). `sizes(entry)` returns the
-    site's file size for one video, or None; it is slow, so only ask when a
-    length matches and nothing cheaper settles it."""
+def scan_folder(folder, recursive=True, progress=None, cancelled=None):
+    """Objects with path, name, ext, size, mtime, duration, width, height,
+    has_video, has_audio and problem ("unfinished", "broken" or None)."""
 ```
 
 ### multiplay
@@ -147,8 +151,8 @@ def match_entries(entries, folder, sizes=None, job=None):
 Its functions and page are its own. The main window shows
 `multiplay/index.html?embed=1` in a frame that fills the space right of the
 menu, so in `embed` mode the page brings its own controls but no app title.
-Sent to the frame with `postMessage`: `{type: "play", folders: [..], paths: [..]}`
-when someone picks videos in the Folder screen, and `{type: "visible", on: bool}`:
+Sent to the frame with `postMessage`: `{type: "play", folders: [..], paths: [..], mode?: "compare"}`
+when someone picks videos in the Folder or Clean up screen, and `{type: "visible", on: bool}`:
 stop playing when hidden. More walls: `shell.open_window("multiplay/index.html?...")`.
 
 ## Try it

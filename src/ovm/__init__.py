@@ -2,4 +2,4 @@
 
 APP_NAME = "Online Video Manager"
 APP_ID = "OnlineVideoManager"
-__version__ = "1.1.0"
+__version__ = "2.0.0-dev"
