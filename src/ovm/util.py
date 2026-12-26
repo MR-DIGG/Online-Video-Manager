@@ -35,13 +35,6 @@ def data_dir():
     return d
 
 
-def human_size(n):
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024 or unit == "TB":
-            return f"{n:,.0f} {unit}" if unit == "B" else f"{n:,.1f} {unit}"
-        n /= 1024
-
-
 def open_path(path):
     if IS_WINDOWS:
         os.startfile(path)  # noqa: S606 (Windows only)
@@ -49,13 +42,6 @@ def open_path(path):
         subprocess.Popen(["open", path])
     else:
         subprocess.Popen(["xdg-open", path])
-
-
-def self_command(*args):
-    """Command line that re-launches this app with extra arguments."""
-    if FROZEN:
-        return [sys.executable, *args]
-    return [sys.executable, "-m", "ovm", *args]
 
 
 class Settings:

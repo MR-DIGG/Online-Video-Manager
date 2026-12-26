@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Online Video Manager</title>
+<link rel="stylesheet" href="theme.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<nav>
+  <div class="brand"><i>▚▚</i> ONLINE<br>VIDEO MANAGER</div>
+  <button data-go="download">Download<span class="count" id="navQueue"></span></button>
+  <button data-go="folder">Folder</button>
+  <button data-go="cleanup">Clean up</button>
+  <button data-go="multiplay">Multiplay</button>
+  <div class="grow"></div>
+  <div id="tasks" aria-live="polite"></div>
+  <button data-go="settings">Settings</button>
+</nav>
+<main>
+  <section id="download" class="screen"></section>
+  <section id="folder" class="screen"></section>
+  <section id="cleanup" class="screen"></section>
+  <section id="multiplay" class="screen"></section>
+  <section id="settings" class="screen"></section>
+</main>
+<div id="toasts" aria-live="polite"></div>
+<script src="ovm.js"></script>
+<script src="base.js"></script>
+<script src="download.js"></script>
+<script src="folder.js"></script>
+<script src="cleanup.js"></script>
+<script src="settings.js"></script>
+<script src="main.js"></script>
+</body>
+</html>

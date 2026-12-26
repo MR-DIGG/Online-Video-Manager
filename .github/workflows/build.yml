@@ -29,6 +29,18 @@ jobs:
       - name: Install tools
         run: python -m pip install -r requirements-build.txt
 
+      - name: Install ffmpeg (for the tests that make real videos)
+        run: choco install ffmpeg --no-progress -y
+
+      - name: Install the helper programs the way the app does
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP "ovm-tools"
+          $env:PYTHONPATH = "src"
+          python -m ovm.downloads.tools $bin
+          if ($LASTEXITCODE -ne 0) { throw "a helper program could not be installed" }
+          $bin >> $env:GITHUB_PATH
+
       - name: Unit tests
         run: python -m pytest -q tests
 
@@ -40,6 +52,7 @@ jobs:
             --icon assets/icon.ico `
             --paths src `
             --add-data "src/ovm/player/web;player/web" `
+            --add-data "src/ovm/ui/web;ui/web" `
             --add-data "assets;assets" `
             --collect-submodules webview `
             run.py
@@ -63,6 +76,21 @@ jobs:
           if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "player did not close in time" }
           if ($p.ExitCode -ne 0) { throw "player smoke test failed (exit $($p.ExitCode))" }
           "Player OK"
+
+      - name: Use the app with real videos
+        shell: pwsh
+        run: |
+          python -m pip install playwright pillow psutil
+          python tests/windows_check.py dist/OnlineVideoManager.exe pictures
+          if ($LASTEXITCODE -ne 0) { throw "the app didn't pass every check" }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures
+          path: pictures
+          retention-days: 3
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v4
         with:

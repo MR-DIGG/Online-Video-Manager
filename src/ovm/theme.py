@@ -1,4 +1,4 @@
-"""Deck palette — warm synth hacker. Shared by the Tk window and the player."""
+"""Deck palette — warm synth hacker. The pages have the same colors in ui/web/theme.css."""
 
 BG        = "#160f0c"   # deep warm black
 BG_PANEL  = "#211510"   # panel brown-black
@@ -16,9 +16,4 @@ RED       = "#ff5252"   # error
 CYAN      = "#7ee0ff"
 LILAC     = "#d6a2ff"
 
-FONT_MONO   = ("Consolas", 10)
-FONT_MONO_S = ("Consolas", 9)
-FONT_MONO_B = ("Consolas", 10, "bold")
-FONT_TITLE  = ("Consolas", 16, "bold")
-
-DUPE_COLORS = [MAGENTA, AMBER, CYAN, GREEN, EMBER, LILAC]
+FONT_MONO = ("Consolas", 10)
