@@ -130,7 +130,13 @@ class Server:
                 parts, query = self.parts()
                 if parts is None:
                     return
-                name = parts[0] if parts else "ui"
+                if not parts:               # relative addresses need the folder
+                    self.send_response(302)
+                    self.send_header("Location", f"/{server.token}/ui/index.html")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                name = parts[0]
                 rest = parts[1:]
                 if name == "events":
                     return self.events()
