@@ -173,7 +173,7 @@ class Comparer:
         if self.by_bytes:
             return "This site has the same files, so size and content are compared."
         if self.matched:
-            return "This site streams its videos, so the frames inside are compared."
+            return "The files here differ from the ones on the site, so the frames inside are compared."
         if self.off:
             return "This site gives nothing to compare renamed files with."
         return None
@@ -208,8 +208,8 @@ class Comparer:
             try:
                 path = self._same_file(fmt) if is_file(fmt) else None
                 by_bytes = path is not None
-                if not path and (not is_file(fmt) or "none" in (fmt.get("vcodec"), fmt.get("acodec"))
-                                 and self.kind == VIDEO or not self.by_bytes):
+                # a tag or a cover changes the size of a file, but not its frames
+                if not path and len(self.claimed) < len(self.paths):
                     path = self._same_frames(fmt)
                 verdict = NEW
             except Refused:

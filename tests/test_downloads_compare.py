@@ -115,6 +115,20 @@ def test_a_file_that_was_given_a_cover_is_still_recognized(web, tmp_path):
     assert c.check(1, {"formats": forms(url, 1)["whole"]})[0] == NEW
 
 
+def test_untouched_and_repackaged_files_in_one_folder(web, tmp_path):
+    """Matching some files by size mustn't stop the search for the others."""
+    d, url, _ = web
+    for n in (0, 1):
+        shutil.copy(d / f"{n}.mp4", tmp_path / f"clip {n}.mp4")
+    for n in (2, 3):
+        ff("-i", d / f"{n}.mp4", "-c", "copy", "-metadata", "title=Mine", tmp_path / f"clip {n}.mp4")
+    c = Comparer(scan_folder(str(tmp_path)), VIDEO)
+    for n in range(4):
+        fmt = form(url, f"{n}.mp4", filesize=(d / f"{n}.mp4").stat().st_size)
+        assert c.check(n, {"formats": [fmt]}) == (HAVE, str(tmp_path / f"clip {n}.mp4"))
+    assert c.check(4, {"formats": forms(url, 4)["whole"]}) == (NEW, None)
+
+
 def test_the_same_size_isnt_enough(web, tmp_path):
     d, url, _ = web
     data = bytearray((d / "0.mp4").read_bytes())
