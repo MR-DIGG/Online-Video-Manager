@@ -140,7 +140,10 @@ def use(p, folder, data, out):
         if extra:
             n = wait(lambda: extra.evaluate(PLAYING) > 1 and extra.evaluate(PLAYING))
             check("the other wall plays", bool(n), f"{n} playing")
-            extra.keyboard.press("Escape")
+            try:
+                extra.keyboard.press("Escape")
+            except Exception:           # it closed before the key came up again
+                pass
             check("escape closes it", bool(wait(lambda: extra.is_closed(), 8)))
 
     def downloading():
@@ -149,8 +152,11 @@ def use(p, folder, data, out):
         check("a hidden wall stops playing", bool(wait(lambda: wall.evaluate(PLAYING) == 0, 5)))
         page.fill("#download textarea", "http://127.0.0.1:9/nothing.mp4")
         page.keyboard.press("Enter")
-        page.wait_for_selector("text=The connection failed", timeout=90000)
-        check("a dead link is explained", True)
+        page.wait_for_selector("#download .card .red, .toast", timeout=90000)
+        said = page.locator("#download .card .red, .toast").first.inner_text()
+        if page.locator("#download summary").count():
+            said += " | " + page.locator("#download details pre").first.text_content()
+        check("a dead link is explained", "The connection failed" in said, said)
         shot("download")
 
     for part in (settings, files, copies, walls, downloading):

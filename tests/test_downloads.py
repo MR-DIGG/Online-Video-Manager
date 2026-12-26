@@ -136,7 +136,11 @@ def test_links():
     ("ERROR: Unsupported URL: http://x", "unsupported", "open_page"),
     ("ERROR: [youtube] a: Premieres in 3 hours", "not_yet", "retry"),
     ("ERROR: Unable to download webpage: <urlopen error timed out>", "network", "retry"),
-    ("ERROR: something odd", "unknown", "retry")])
+    ("ERROR: something odd", "unknown", "retry")    ("ERROR: [generic] x: Unable to download webpage: [WinError 10061] No connection could be "
+     "made because the target machine actively refused it", "network", "retry"),
+    ("ERROR: [generic] x: Failed to perform, curl: (7) Failed to connect to a.b port 443: "
+     "Could not connect to server", "network", "retry"),
+])
 def test_plain_reasons(text, code, action):
     f = explain(text)
     assert (f.code, f.action) == (code, action) and f.message.endswith(".")

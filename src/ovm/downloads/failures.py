@@ -42,6 +42,7 @@ REASONS = [
      "No video was found on this page.", "open_page"),
     ("network", r"timed out|Connection (?:reset|refused|aborted)|getaddrinfo|Name or service not known"
                 r"|Temporary failure in name|Failed to resolve|Network is unreachable|Remote end closed"
+                r"|WinError 1[01]0\d\d|actively refused|Could not connect|Failed to (?:connect|establish)"
                 r"|IncompleteRead|HTTP Error 5\d\d|Unable to connect|EOF occurred",
      "The connection failed.", "retry"),
 ]
