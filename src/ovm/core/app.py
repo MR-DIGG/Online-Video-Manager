@@ -14,10 +14,31 @@ SETTING_KEYS = {"workdir", "geometry", "preset", "parallel", "embed_thumb",
                 "own_folder", "limit_rate", "show_list_first", "rename_template",
                 "rename_start", "rename_pad", "rename_order"}
 
+PRESETS_1X = {"best video+audio (mp4)": "best_mp4", "best video+audio (any container)": "best_any",
+              "1080p max": "1080p", "720p max": "720p", "audio only (mp3)": "mp3",
+              "audio only (m4a)": "m4a", "audio only (best/opus)": "audio"}
+
+
+def carry_over(old):
+    """Settings of version 1 under their names in version 2. Anything 2.0 has
+    no use for is left out, so it goes from the file at the next save. The old
+    start number too: without one, numbering goes on after the last file."""
+    new = {k: v for k, v in old.items() if k in SETTING_KEYS}
+    template, pad = old.get("relabel_template"), str(old.get("relabel_pad", ""))
+    if template and "rename_template" not in new:
+        new["rename_template"] = str(template)
+        new["rename_pad"] = min(8, int(pad)) if pad.isdecimal() else 0
+        new["rename_order"] = "date" if old.get("relabel_order") == "modified" else "name"
+    preset = PRESETS_1X.get(str(old.get("format", "")).strip("▸ "))
+    if preset and "preset" not in new:
+        new["preset"] = preset
+    return new
+
 
 class App:
     def __init__(self, settings=None):
         self.settings = settings or Settings()
+        self.settings.data = carry_over(self.settings.data)
         self._api = {}
         self._listeners = set()
         self._lock = threading.Lock()

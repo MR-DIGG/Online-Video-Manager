@@ -7,9 +7,10 @@ Screens.download = (() => {
     onkeydown: e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(false); } } });
   const preset = h('select', { title: 'Quality', onchange: () => OVM.call('shell.set', { values: { preset: preset.value } }).catch(oops) });
   const more = h('div.card', { hidden: true });
-  const found = h('div'), queue = h('div'), note = h('div.note');
+  const found = h('div'), queue = h('div'), news = h('div'), note = h('div.note');
   const run = btn('▶ Run batch', guard(() => OVM.call('downloads.start')), 'go');
   const stop = btn('Stop', guard(() => OVM.call('downloads.stop')), 'q');
+  const landedBtn = btn('', () => Screens.folder.only('landed'), 'q', { hidden: true, title: 'Show the finished downloads in the Folder screen' });
   const failedBtn = btn('Retry failed', guard(() => OVM.call('downloads.retry', { ids: items.filter(i => i.state === 'failed').map(i => i.id) })), 'q');
 
   const f = {
@@ -64,10 +65,10 @@ Screens.download = (() => {
   async function one(url, opts, now, many) {
     const r = await lookup('Reading the link', cb => OVM.job('downloads.look', { url, folder: opts.folder, sign_in: opts.sign_in }, cb), e => broken(e, url, opts, now));
     if (!r) return;
-    const fresh = r.entries.filter(e => e.state === 'new');
+    const fresh = r.entries.filter(wanted);
     const single = r.entries.length === 1;
-    if (!single && State.info.settings.show_list_first && !many) { show(r, opts, now, true); return; }
-    if (single && !fresh.length) { show(r, opts, now, true); return; }
+    if (!single && (r.big || State.info.settings.show_list_first) && !many) { show(r, opts, now, true); return; }
+    if ((single && !fresh.length) || r.incomplete) { show(r, opts, now, true); return; }
     if (fresh.length) await add(fresh, opts, now);
     if (single) toast(now ? 'Downloading.' : 'Added to the queue.', 'ok', 2500);
     else if (many) toast(`${r.title}: ${counts(r)}`, 'ok');
@@ -135,25 +136,27 @@ Screens.download = (() => {
       [['Add to queue', get(false)], ['Download now', get(true), 'go']]);
   });
 
+  // "check": the names settle nothing, so the files are compared first.
+  const wanted = e => e.state === 'new' || e.state === 'check';
   const n = (r, s) => r.entries.filter(e => e.state === s).length;
-  const counts = r => [`${n(r, 'new')} new`, `${n(r, 'have')} already here`, n(r, 'probably') && `${n(r, 'probably')} probably here`, r.gone && `${r.gone} private or deleted`].filter(Boolean).join(' · ');
+  const counts = r => [`${n(r, 'new')} new`, n(r, 'check') && `${n(r, 'check')} to compare`, `${n(r, 'have')} already here`, n(r, 'probably') && `${n(r, 'probably')} probably here`, r.gone && `${r.gone} private or deleted`].filter(Boolean).join(' · ');
 
   // The card for a playlist, a channel or search results. choose: nothing has
   // been queued yet, so the ticks decide.
   function show(r, opts, now, choose, isSearch) {
     looked = r;
-    const picked = new Set(choose && !isSearch ? r.entries.filter(e => e.state === 'new') : []);
-    let tab = isSearch ? 'all' : n(r, 'new') && choose ? 'new' : n(r, 'probably') ? 'probably' : 'all';
+    const picked = new Set(choose && !isSearch ? r.entries.filter(wanted) : []);
+    let tab = isSearch ? 'all' : n(r, 'new') && choose ? 'new' : n(r, 'check') ? 'check' : n(r, 'probably') ? 'probably' : 'all';
     const list = h('div.list'), tabs = h('div.tabs');
     const get = btn('', guard(async () => {
       const chosen = r.entries.filter(e => picked.has(e));
       await add(chosen, opts, now); found.replaceChildren();
       toast(`${plural(chosen.length, 'video')} added to the queue.`, 'ok', 3000);
     }), 'go');
-    const label = { new: ['New', 'green'], have: ['Already here', 'dim'], probably: ['Probably here', 'amber'] };
+    const label = { new: ['New', 'green'], check: ['To compare', 'magenta'], have: ['Already here', 'dim'], probably: ['Probably here', 'amber'] };
     const draw = () => {
       get.textContent = picked.size ? `${now ? 'Download' : 'Add'} ${picked.size}` : 'Nothing ticked'; get.disabled = !picked.size;
-      tabs.replaceChildren(...[['all', 'All'], ['new', 'New'], ['probably', 'Probably here'], ['have', 'Already here']]
+      tabs.replaceChildren(...[['all', 'All'], ['new', 'New'], ['check', 'To compare'], ['probably', 'Probably here'], ['have', 'Already here']]
         .filter(([k]) => k === 'all' || n(r, k)).map(([k, t]) => btn(`${t} ${k === 'all' ? r.entries.length : n(r, k)}`, () => { tab = k; rows(); draw(); }, 'q s' + (k === tab ? ' on' : ''))),
         h('div.grow'), btn('Tick all shown', () => { shown().forEach(e => picked.add(e)); rows(); draw(); }, 'q s'), btn('Untick all', () => { picked.clear(); rows(); draw(); }, 'q s'));
     };
@@ -164,7 +167,9 @@ Screens.download = (() => {
       h('span.dim', {}, e.live ? 'Live' : clock(e.duration)), h('span.' + label[e.state][1], {}, label[e.state][0]))));
     const card = h('div.card', {}, h('div.row', {},
       h('div.grow', {}, h('b.amber.cut', {}, r.title || 'Results'), h('div', {}, isSearch ? plural(r.entries.length, 'result') : counts(r)),
-        !choose && h('div.dim', {}, n(r, 'new') ? `The new ones are ${now ? 'downloading' : 'in the queue'}.` : 'Nothing new to download.')),
+        r.incomplete ? h('div.amber', { role: 'status' }, r.incomplete) : null,
+        n(r, 'check') ? h('div.dim', {}, 'The ones to compare are checked against your files before they download. The ones you have are skipped.') : null,
+        !choose && h('div.dim', {}, r.entries.some(wanted) ? `${n(r, 'check') ? 'They are' : 'The new ones are'} ${now ? 'downloading' : 'in the queue'}.` : 'Nothing new to download.')),
       get, h('button.x', { title: 'Close', onclick: () => found.replaceChildren() }, '✕')));
     if (r.entries.length) { card.append(h('div', { style: 'height:9px' }), tabs, list); if (choose || n(r, 'probably')) rows(); draw(); }
     if (!choose && !n(r, 'probably')) { tabs.hidden = list.hidden = get.hidden = true; card.firstChild.insertBefore(btn('See the list', e => { tabs.hidden = list.hidden = get.hidden = false; rows(); e.target.remove(); }, 'q'), get); }
@@ -173,7 +178,7 @@ Screens.download = (() => {
 
   // ---------------------------------------------------------------- queue
   const els = new Map();
-  const STATE = { waiting: 'Waiting', running: 'Downloading', paused: 'Paused', done: 'Done', failed: 'Failed' };
+  const STATE = { waiting: 'Waiting', running: 'Downloading', paused: 'Paused', done: 'Just landed', failed: 'Failed' };
   function row(i) {
     const bits = [i.percent != null && (i.state === 'running' || i.state === 'paused') && Math.round(i.percent) + '%', i.state === 'running' && i.speed && size(i.speed) + '/s', i.eta != null && i.state === 'running' && clock(i.eta) + ' left', i.state === 'done' && size(i.size)].filter(Boolean).join(' · ');
     const act = (t, name, cls = 'q s') => btn(t, guard(() => OVM.call('downloads.' + name, { ids: [i.id] })), cls);
@@ -190,7 +195,7 @@ Screens.download = (() => {
       h('div', { style: 'min-width:0' }, h('div.cut', { title: i.url }, i.title || i.url),
         i.state === 'failed' && i.error ? h('div.red.small', {}, i.error.message, i.error.detail && h('details', {}, h('summary', {}, 'Details'), h('pre', {}, i.error.detail))) : (sub => sub && h('div.dim.small.cut', {}, sub))(i.text && i.text !== 'Done' ? i.text : i.group_title),
         i.state === 'running' && h('div.bar' + (i.percent == null ? '.busy' : ''), {}, h('i', i.percent == null ? {} : { style: `width:${i.percent}%` }))),
-      h('div', {}, h('div.' + color, {}, STATE[i.state]), h('div.dim.small', {}, bits)), acts);
+      h('div', {}, h('div.' + color, {}, i.state !== 'done' || (i.path && !/^Already/.test(i.text)) ? STATE[i.state] : i.path || /^Already/.test(i.text) ? 'Already here' : 'Done'), h('div.dim.small', {}, bits)), acts);
     el.dataset.id = i.id; el.dataset.state = i.state; el.dataset.thumb = i.thumb || (i.state === 'done' && i.path) || '';
     return el;
   }
@@ -200,6 +205,14 @@ Screens.download = (() => {
     const el = row(i), pic = old.firstChild;
     if (old.dataset.thumb === el.dataset.thumb) el.firstChild.replaceWith(pic);
     old.replaceWith(el); els.set(i.id, el);
+  }
+  // Why the queue stopped or waits, and how far the comparing is.
+  let notice = null, check = null;
+  function tell() {
+    const c = check;
+    news.replaceChildren(...[notice && h('div.card.amber', { role: 'status' }, notice),
+      c && h('div.card', {}, h('div', {}, c.text || `Compared ${c.done.toLocaleString()} of ${c.total.toLocaleString()}: ${c.have.toLocaleString()} already here, ${c.new.toLocaleString()} new${c.unknown ? `, ${c.unknown.toLocaleString()} unclear` : ''}`),
+        c.how && h('div.dim.small', {}, c.how), h('div.bar', {}, h('i', { style: `width:${c.total ? 100 * c.done / c.total : 0}%` })))].filter(Boolean));
   }
   function put(i) {
     const k = items.findIndex(x => x.id === i.id);
@@ -212,18 +225,23 @@ Screens.download = (() => {
   }
   function all(q) {
     const before = new Map(items.map(i => [i.id, i]));
-    items = q.items; running = q.running;
+    items = q.items; running = q.running; notice = q.notice || null; check = q.check || null; tell();
     const now = new Set(items.map(i => i.id)); for (const id of [...els.keys()]) if (!now.has(id)) els.delete(id);
     for (const i of items) { const el = els.get(i.id); if (!el) els.set(i.id, row(i)); else if (!same(before.get(i.id), i)) renew(el, i); }
     arrange(queue, items.length ? items.map(i => els.get(i.id))
       : [h('div.empty', {}, h('b', {}, 'Nothing in the queue'), 'Paste a link above to begin. Playlists only get the videos you don\'t have yet.')]);
     foot();
   }
-  function foot() {
+  let drawing = false;
+  function foot() {        // at most once per frame, however fast the news comes
+    if (!drawing) { drawing = true; requestAnimationFrame(() => { drawing = false; footNow(); }); setTimeout(() => { if (drawing) { drawing = false; footNow(); } }, 500); }
+  }
+  function footNow() {
     const c = s => items.filter(i => i.state === s).length;
     const speed = items.reduce((a, i) => a + (i.state === 'running' && i.speed || 0), 0);
     run.textContent = `▶ Run batch${c('waiting') ? ` (${c('waiting')})` : ''}`; run.disabled = running || !c('waiting');
     stop.disabled = !running; failedBtn.hidden = !c('failed');
+    const landed = items.filter(i => i.state === 'done' && i.path && !/^Already/.test(i.text)).length; landedBtn.hidden = !landed; landedBtn.textContent = `See ${landed} just landed`;
     $('#navQueue').textContent = c('running') + c('waiting') || '';
     note.textContent = [c('running') && `${c('running')} downloading`, speed && size(speed) + '/s', `saving to ${State.workdir}`].filter(Boolean).join(' · '); note.title = State.workdir;
   }
@@ -244,10 +262,10 @@ Screens.download = (() => {
   root.append(h('div.pad', {}, h('h1', {}, 'Download'),
     h('div.row', {}, box, btn('Add to queue', () => go(false)), btn('Download now', () => go(true), 'go')),
     h('div.row.wrap', { style: 'margin-top:9px' }, preset, btn('Exact quality', exact, 'q', { title: 'Choose among the qualities the site has for this video' }), btn('Options', () => { more.hidden = !more.hidden; }, 'q'), h('span.dim.cut.grow', { id: 'dlFolder' }), btn('Change folder', guard(() => chooseFolder()), 'q')),
-    more, found, h('div.card', {}, h('div.row', { style: 'margin-bottom:9px' }, h('h2.grow', {}, 'Queue'), btn('Clear done', guard(() => OVM.call('downloads.clear_done')), 'q s')), queue)),
-  h('div.foot', {}, run, stop, failedBtn, note));
+    more, found, news, h('div.card', {}, h('div.row', { style: 'margin-bottom:9px' }, h('h2.grow', {}, 'Queue'), btn('Clear done', guard(() => OVM.call('downloads.clear_done')), 'q s')), queue)),
+  h('div.foot', {}, run, stop, failedBtn, landedBtn, note));
 
-  OVM.on('downloads.item', put); OVM.on('downloads.queue', all); OVM.on('connected', refresh);
+  OVM.on('downloads.item', put); OVM.on('downloads.queue', all); OVM.on('downloads.check', c => { check = c; tell(); }); OVM.on('connected', refresh);
   return {
     async init() {
       const s = State.info.settings;

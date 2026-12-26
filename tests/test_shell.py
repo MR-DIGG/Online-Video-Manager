@@ -138,3 +138,21 @@ def test_fullscreen_only_changes_when_needed(app):
         app.call("shell.fullscreen", {"win": "w1", "on": on})
     assert w.toggles == 2 and not app.windows.is_full(w)
     app.windows = None
+
+
+def test_settings_of_version_1_carry_over(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({
+        "workdir": str(tmp_path), "relabel_template": "Trip #[increment]", "relabel_start": "1",
+        "relabel_pad": "3", "relabel_order": "modified", "format": "▸ 1080p max", "parallel": 3,
+        "playlists": True}), encoding="utf-8")
+    a = build_app(Settings(str(path)))
+    assert a.get_settings() == {
+        "workdir": str(tmp_path), "rename_template": "Trip #[increment]", "rename_pad": 3,
+        "rename_order": "date", "preset": "1080p", "parallel": 3}
+    a.set_settings({"rename_template": "New [number]"})
+    a.close()
+    again = build_app(Settings(str(path)))
+    assert again.get_settings()["rename_template"] == "New [number]"
+    assert "relabel_template" not in path.read_text(encoding="utf-8")
+    again.close()

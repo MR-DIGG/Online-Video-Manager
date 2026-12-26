@@ -9,7 +9,12 @@ Screens.folder = (() => {
   const sort = h('select', { title: 'Sort by', onchange: () => draw() }, ...[['name', 'Name'], ['new', 'Newest first'], ['old', 'Oldest first'], ['long', 'Longest first'], ['short', 'Shortest first'], ['big', 'Largest first'], ['res', 'Best resolution first']].map(([v, t]) => h('option', { value: v }, t)));
   const kind = h('select', { title: 'Show', onchange: () => draw() }, ...[['media', 'Video and sound'], ['video', 'Video only'], ['all', 'All files']].map(([v, t]) => h('option', { value: v }, t)));
   const deep = h('input', { type: 'checkbox', onchange: () => load() });
-  let rows = false;
+  let rows = false, state = 'any';
+  // Where a file stands. The folder part works it out; nothing is saved.
+  const STATUS = { landed: ['Just landed', 'magenta'], new: ['New', 'green'], rename: ['Needs renaming', 'amber'], unfinished: ['Unfinished', 'red'] };
+  const states = h('div.tabs', { hidden: true, style: 'margin-top:9px;flex-wrap:wrap' });
+  const has = (f, s) => s === 'any' || (s === 'sorted' ? !(f.status || []).some(x => x !== 'new') : (f.status || []).includes(s));
+  const labels = f => h('span.marks', {}, ...(f.status || []).filter(s => STATUS[s]).map(s => h('span.' + STATUS[s][1], {}, STATUS[s][0])));
   const grid = h('div.grid', { tabIndex: 0 }), dirs = h('div.row.wrap', { style: 'margin-top:11px' }), note = h('div.note');
   const toggle = btn('List', () => { rows = !rows; grid.classList.toggle('rows', rows); toggle.textContent = rows ? 'Pictures' : 'List'; }, 'q');
 
@@ -23,7 +28,7 @@ Screens.folder = (() => {
       if (my !== seq) return;
       // Files that didn't change stay the same objects, and keep their tiles.
       const old = new Map(data.files.map(f => [f.path, f]));
-      d.files = d.files.map(f => { const o = old.get(f.path); return o && o.size === f.size && o.mtime === f.mtime ? Object.assign(o, { media: f.media }) : f; });
+      d.files = d.files.map(f => { const o = old.get(f.path); return o && o.size === f.size && o.mtime === f.mtime ? Object.assign(o, { media: f.media, status: f.status }) : f; });
       data = d; loaded = true;
       const have = new Set(d.files.map(f => f.path)); sel = new Set([...sel].filter(p => have.has(p)));
       path.value = d.path; draw();
@@ -36,12 +41,19 @@ Screens.folder = (() => {
   }
   function draw() {
     const q = find.value.trim().toLowerCase();
-    view = data.files.filter(f => (kind.value === 'all' || (kind.value === 'video' ? f.kind === 'video' : f.kind !== 'other')) && (!q || f.name.toLowerCase().includes(q))).sort(by[sort.value]);
+    const shown = data.files.filter(f => (kind.value === 'all' || (kind.value === 'video' ? f.kind === 'video' : f.kind !== 'other')) && (!q || f.name.toLowerCase().includes(q)));
+    const count = s => shown.filter(f => has(f, s)).length;
+    const some = Object.keys(STATUS).filter(s => s === state || count(s));
+    if (!some.length) state = 'any';
+    states.hidden = !some.length;
+    states.replaceChildren(...[['any', 'All'], ...some.map(s => [s, STATUS[s][0]]), ['sorted', 'Sorted in']].map(([s, t]) => btn(`${t} ${count(s)}`, () => { state = s; draw(); }, 'q s' + (s === state ? ' on' : ''))));
+    view = shown.filter(f => has(f, state)).sort(by[sort.value]);
     dirs.replaceChildren(...(data.parent ? [btn('▲ Up', () => setFolder(data.parent), 'q s')] : []), ...data.dirs.map(d => btn('▸ ' + d.name, () => setFolder(d.path), 'q s')));
     const now = new Set(view); for (const [p, el] of [...els]) if (!now.has(el.file)) els.delete(p);
     arrange(grid, view.map(f => els.get(f.path) || tile(f)));
     for (const f of view) els.get(f.path).classList.toggle('sel', sel.has(f.path));
-    if (!view.length && loaded) grid.replaceChildren(h('div.empty', { style: 'grid-column:1/-1' }, h('b', {}, q ? 'No matches' : 'No videos here'), q ? 'Try another search.' : 'Pick another folder, or tick Subfolders.'));
+    for (const f of view) { const el = els.get(f.path), now = String(f.status || ''); if (el.dataset.status !== now) { $('.marks', el).replaceWith(labels(f)); el.dataset.status = now; } }
+    if (!view.length && loaded) grid.replaceChildren(h('div.empty', { style: 'grid-column:1/-1' }, h('b', {}, q || state !== 'any' ? 'No matches' : 'No videos here'), q ? 'Try another search.' : state !== 'any' ? 'Choose All to see every file.' : 'Pick another folder, or tick Subfolders.'));
     foot();
   }
   function tile(f) {
@@ -49,7 +61,7 @@ Screens.folder = (() => {
     if (f.kind === 'video') shot.append(h('img', { loading: 'lazy', alt: '', src: OVM.url('thumb/?path=' + encodeURIComponent(f.path)), onerror: e => e.target.remove() }));
     const len = h('span.len', { hidden: f.duration == null }, clock(f.duration)); shot.append(len);
     const info = () => [size(f.size), f.height && f.height + 'p', rows && clock(f.duration)].filter(Boolean).join(' · ');
-    const el = h('div.f' + (sel.has(f.path) ? '.sel' : ''), { title: f.path }, shot, h('div.n', {}, f.name), h('div.dim.small', {}, info()));
+    const el = h('div.f' + (sel.has(f.path) ? '.sel' : ''), { title: f.path }, shot, labels(f), h('div.n', {}, f.name), h('div.dim.small', {}, info()));
     let timer, v;
     const off = () => { clearTimeout(timer); if (v) { v.pause(); v.removeAttribute('src'); v.load(); v.remove(); v = null; } };
     if (f.kind === 'video' && f.media) {
@@ -60,7 +72,7 @@ Screens.folder = (() => {
       shot.addEventListener('pointerleave', off);
     }
     el.addEventListener('click', e => pick(f, e)); el.addEventListener('dblclick', guard(() => OVM.call('shell.open_path', { path: f.path })));
-    el.file = f; els.set(f.path, el); return el;
+    el.file = f; el.dataset.status = String(f.status || ''); els.set(f.path, el); return el;
   }
   function pick(f, e) {
     grid.focus({ preventScroll: true });
@@ -96,9 +108,10 @@ Screens.folder = (() => {
 
   const rename = guard(async () => {
     const files = (sel.size ? chosen() : view).filter(f => f.kind !== 'other'); if (!files.length) return;
-    const s = State.info.settings, out = h('div', { style: 'max-height:38vh;overflow:auto;margin-top:12px' });
-    const t = h('input', { type: 'text', value: s.rename_template || 'Summer Vacation #[number]', style: 'width:100%' });
-    const start = h('input', { type: 'number', value: s.rename_start ?? (s.rename_template ? '' : 1), min: 0, placeholder: 'next', title: 'Leave empty to carry on from the highest number in the folder', style: 'width:80px' }), pad = h('input', { type: 'number', value: s.rename_pad ?? 0, min: 0, max: 8, style: 'width:80px' });
+    // Carry on in the folder's own style, if it has one.
+    const s = State.info.settings, own = data.pattern, out = h('div', { style: 'max-height:38vh;overflow:auto;margin-top:12px' });
+    const t = h('input', { type: 'text', value: (own && own.template) || s.rename_template || 'Summer Vacation #[number]', style: 'width:100%' });
+    const start = h('input', { type: 'number', value: own ? '' : s.rename_start ?? (s.rename_template ? '' : 1), min: 0, placeholder: own && own.next != null ? String(own.next) : 'next', title: 'Leave empty to carry on from the highest number in the folder', style: 'width:80px' }), pad = h('input', { type: 'number', value: (own ? own.pad : s.rename_pad) ?? 0, min: 0, max: 8, style: 'width:80px' });
     const order = h('select', {}, h('option', { value: 'name' }, 'Name'), h('option', { value: 'date' }, 'Date')); order.value = s.rename_order || 'name';
     let plan = [], n = 0, timer;
     const preview = async () => {
@@ -163,7 +176,7 @@ Screens.folder = (() => {
   }
 
   root.append(h('div.pad', {}, h('h1', {}, 'Folder'), h('div.row', {}, path, btn('Browse', guard(() => chooseFolder())), btn('Open in Windows', guard(() => OVM.call('shell.open_path', { path: State.workdir })), 'q')),
-    h('div.row.wrap', { style: 'margin-top:9px' }, find, sort, kind, h('label.c', {}, deep, 'Subfolders'), toggle, btn('Refresh', () => load(), 'q')), dirs, grid),
+    h('div.row.wrap', { style: 'margin-top:9px' }, find, sort, kind, h('label.c', {}, deep, 'Subfolders'), toggle, btn('Refresh', () => load(), 'q')), states, dirs, grid),
   h('div.foot', {}, play, ren, undo, mov, editBox, del, note));
 
   OVM.on('folder.details', list => { const m = new Map(data.files.map(f => [f.path, f])); for (const d of list) { const f = m.get(d.path); if (f) { Object.assign(f, d); const el = els.get(f.path); if (el) { const len = $('.len', el); len.textContent = clock(f.duration); len.hidden = f.duration == null; el.lastChild.textContent = [size(f.size), f.height && f.height + 'p'].filter(Boolean).join(' · '); } } } });
@@ -174,5 +187,5 @@ Screens.folder = (() => {
     later = setTimeout(() => { later = null; if (dirty && root.classList.contains('on')) load(); }, Math.max(400, looked + 4000 - Date.now()));
   });
   OVM.on('downloads.item', i => { if (i.state === 'done') dirty = true; });
-  return { init() {}, show() { if (dirty) load(); }, folder() { sel.clear(); dirty = true; if (root.classList.contains('on')) load(); } };
+  return { init() {}, only(s) { state = s; find.value = ''; dirty = true; go('folder'); }, show() { if (dirty) load(); }, folder() { sel.clear(); state = 'any'; dirty = true; if (root.classList.contains('on')) load(); } };
 })();

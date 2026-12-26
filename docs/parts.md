@@ -94,7 +94,7 @@ that need one fail with code `no_window`.
 ### downloads
 
 ```
-Entry  {id, site, url, title, duration, uploader, thumb, live, state: "new"|"have"|"probably", path}
+Entry  {id, site, url, title, duration, uploader, thumb, live, state: "new"|"have"|"probably"|"check", path}
 Item   {id, url, title, thumb, state: "waiting"|"running"|"paused"|"done"|"failed",
         percent, speed, eta, size, text, error: {code,message,detail,action}|null, path,
         group, group_title, can_finish, method}
@@ -102,17 +102,20 @@ Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapter
          live_from_start, sign_in: null|"firefox"|<cookies file>, own_folder, limit_rate, embed_thumb}
 ```
 
-- `look(url, folder)` → job `{kind: "video"|"playlist"|"channel"|"live", title, url, entries, counts: {new,have,probably}}`
+- `look(url, folder)` → job `{kind: "video"|"playlist"|"channel"|"live", title, url, entries, counts: {new,have,probably,check}, gone, big, incomplete}`.
+  `incomplete` is a sentence or null: the site broke the list off partway.
+  `check`: names settle nothing, so files are compared before downloading. `big`: show the list first
 - `search(query, limit=20, folder)` → job, same shape, kind `"search"`
 - `formats(url)` → job `{formats: [{id,label,height,ext,size}], subtitles: [{lang,name}]}`
 - `add(entries, options)` → Items. `entries` are Entry objects or plain links.
-- `queue()` → `{items, running}`; `start()`, `stop()`, `pause(ids)`, `resume(ids)`,
+- `queue()` → `{items, running, notice, check}`: `notice` is a sentence or null (why it stopped or waits),
+  `check` is null or `{done, total, have, new, unknown, how, text?}`; `start()`, `stop()`, `pause(ids)`, `resume(ids)`,
   `retry(ids, options?)`, `remove(ids)`, `reorder(ids)`, `clear_done()`,
   `finish(ids)` (stop a live recording and keep it)
 - `presets()` → `[{id,label,kind}]`, kind is video or audio
 - `tools()` → `[{id,name,version,why}]`; `update_tools()` → job, result
   `{tools, problems: [{id,message,detail}]}`
-- Events: `downloads.item` (Item), `downloads.queue` (same as `queue()`)
+- Events: `downloads.item` (Item), `downloads.queue` (same as `queue()`), `downloads.check` (`check` or null)
 - `error.action`: `"sign_in"`, `"update_tools"`, `"open_page"`, `"retry"` or null
 - A playlist link given to `add` becomes a finished Item with `counts` and
   `probably` (Entries to offer); its new videos follow with `group` = its id
@@ -122,14 +125,20 @@ Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapter
 ### folder
 
 ```
-File {path, name, folder, size, mtime, kind: "video"|"audio"|"other", duration, width, height, media}
+File {path, name, folder, size, mtime, kind: "video"|"audio"|"other", duration, width, height, media, status, key}
 ```
 
-- `list(path, recursive=False)` → `{path, parent, dirs: [{name,path}], files: [File]}`. Must be quick: leave `width`/`height` null if they'd cost time.
+`status` is a list: `"landed"` (arrived since the app opened), `"new"` (last 24
+hours), `"rename"` (doesn't fit the saved naming pattern), `"unfinished"`. Empty
+or only `new` means sorted in. It is worked out each time and never saved.
+
+- `list(path, recursive=False)` → `{path, parent, dirs: [{name,path}], files: [File], counts, pattern: {template,next,pad} or null}`. Must be quick: leave `width`/`height` null if they'd cost time.
 - `details(paths)` → job; sends event `folder.details` `[{path,duration,width,height,codec}]` as it goes
 - Pictures at `thumb/?path=<path>` (jpeg, held in memory)
-- `scan(folders, recursive)` → job `{groups: [{id, kind: "identical"|"same_video"|"maybe", why, files: [File], keep: path}], broken: [{path, why}], note: text or null}`
+- `scan(folders, recursive, deep=False)` (exact copies; `deep` also finds the same video in another quality, and broken files) → job `{groups: [{id, kind: "identical"|"same_video"|"maybe", why, files: [File], keep: path}], broken: [{path, why}], note: text or null}`
 - `not_duplicates(paths)` (this session only), `recycle(paths)` → `{done, failed: [{path,message}]}`
+- `recycle_copies([{kind, keep, extras}])` (each `{path,size,mtime,key}`) → job, same result; refuses what changed since the scan.
+  `changed_files(files)` → paths that are gone or different
 - `rename_preview(paths, template, start, pad, order)` → `[{path, old, new, problem}]`;
   `rename(items)` → `{done, failed}`; `undo_rename()`; `can_undo()`
 - `move(paths, to)` → job `{done, failed}`
