@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 
+from PIL import ImageGrab
 from playwright.sync_api import sync_playwright
 
 PORT = 9333
@@ -59,7 +60,8 @@ def use(p, folder, data, out):
     call = lambda name, args={}: page.evaluate(                                         # noqa: E731
         "([n, a]) => OVM.call(n, a)", [name, args])
 
-    check("old scan cache is gone", not os.path.exists(os.path.join(data, "scan_cache.json")))
+    check("old scan cache is gone", bool(wait(
+        lambda: not os.path.exists(os.path.join(data, "scan_cache.json")))))
 
     page.click("nav >> text=Settings")
     page.click("#settings >> text=Update tools")
@@ -153,8 +155,7 @@ def main(exe, out):
         json.dump({"workdir": folder, "geometry": "1000x700"}, f)
     with open(os.path.join(data, "scan_cache.json"), "w", encoding="utf-8") as f:
         f.write("{}")
-    env = dict(os.environ, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f"--remote-debugging-port={PORT}")
-    app = subprocess.Popen([exe], env=env)
+    app = subprocess.Popen([exe, "--debug-port", str(PORT)])
     try:
         import urllib.request
 
@@ -167,6 +168,9 @@ def main(exe, out):
             sys.exit("the app's window never opened")
         with sync_playwright() as p:
             use(p, folder, data, out)
+    except BaseException:
+        ImageGrab.grab().save(os.path.join(out, "screen-when-it-failed.png"))
+        raise
     finally:
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(app.pid)], capture_output=True)
     saved = sorted(os.listdir(data))

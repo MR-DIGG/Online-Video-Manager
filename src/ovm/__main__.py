@@ -23,6 +23,8 @@ def main(argv=None):
                    help="start up, check everything loaded, then exit")
     p.add_argument("--serve", metavar="FOLDER", nargs="?", const="",
                    help="development: no window, print the address to open")
+    p.add_argument("--debug-port", type=int, metavar="PORT",
+                   help="development: let a test click through the window")
     p.add_argument("--version", action="store_true")
     args, _unknown = p.parse_known_args(argv)
 
@@ -40,7 +42,7 @@ def main(argv=None):
         return run_wall(args.multiplay or None, smoke=args.smoke_test)
 
     from .ui.shell import run
-    return run(smoke=args.smoke_test)
+    return run(smoke=args.smoke_test, debug_port=args.debug_port)
 
 
 if __name__ == "__main__":

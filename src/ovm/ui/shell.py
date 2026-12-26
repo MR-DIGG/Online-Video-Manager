@@ -190,19 +190,20 @@ def _recycle_old_caches():
             recycle([path])
 
 
-def run(page="ui/index.html", smoke=False):
+def run(page="ui/index.html", smoke=False, debug_port=None):
     """The real app. Returns the exit code."""
     app = build_app()
     if smoke:                       # a test run must not touch real settings
         app.settings.save = lambda: None
     else:
-        _recycle_old_caches()
+        threading.Thread(target=_recycle_old_caches, daemon=True).start()
     app.start()
     try:
         try:
             import webview
         except Exception:
             return 3 if smoke else _browser_fallback(app, page)
+        webview.settings["REMOTE_DEBUGGING_PORT"] = debug_port
         app.windows = Windows(app)
         width, height = _saved_size(app)
         main = app.windows.get(app.windows.open(page, APP_NAME, width, height))
