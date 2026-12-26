@@ -69,6 +69,16 @@ def test_renamed_files_are_recognized_by_size():
     assert match(e, [local("001.mp4", joined, 212.1)], ask=lambda i: {})[0][0] == PROBABLY
 
 
+def test_a_list_without_lengths_like_youtube_shorts():
+    info = details(31.4, {1080: 9_000_000})
+    ask = lambda items: {n: info for n, _ in items}         # noqa: E731
+    e = [entry("a", "Short", None)]
+    assert match(e, [local("001.mp4", 10_010_000, 31.4)], ask=ask)[0][0] == HAVE
+    assert match(e, [local("001.mp4", 10_010_000, 45)], ask=ask)[0][0] == NEW
+    # every file still has its own id, so there is nothing to ask
+    assert match(e, [local("T [dQw4w9WgXcQ].mp4", 10_010_000, 31.4)], ask=None)[0][0] == NEW
+
+
 def test_each_file_stands_for_one_video():
     info = details(60.0, {1080: 10_000_000})
     ask = lambda items: {n: info for n, _ in items}         # noqa: E731
