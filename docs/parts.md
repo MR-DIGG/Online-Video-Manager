@@ -102,7 +102,8 @@ Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapter
          live_from_start, sign_in: null|"firefox"|<cookies file>, own_folder, limit_rate, embed_thumb}
 ```
 
-- `look(url, folder)` → job `{kind: "video"|"playlist"|"channel"|"live", title, url, entries, counts: {new,have,probably,check}, gone, big}`.
+- `look(url, folder)` → job `{kind: "video"|"playlist"|"channel"|"live", title, url, entries, counts: {new,have,probably,check}, gone, big, incomplete}`.
+  `incomplete` is a sentence or null: the site broke the list off partway.
   `check`: names settle nothing, so files are compared before downloading. `big`: show the list first
 - `search(query, limit=20, folder)` → job, same shape, kind `"search"`
 - `formats(url)` → job `{formats: [{id,label,height,ext,size}], subtitles: [{lang,name}]}`

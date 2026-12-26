@@ -68,7 +68,7 @@ Screens.download = (() => {
     const fresh = r.entries.filter(wanted);
     const single = r.entries.length === 1;
     if (!single && (r.big || State.info.settings.show_list_first) && !many) { show(r, opts, now, true); return; }
-    if (single && !fresh.length) { show(r, opts, now, true); return; }
+    if ((single && !fresh.length) || r.incomplete) { show(r, opts, now, true); return; }
     if (fresh.length) await add(fresh, opts, now);
     if (single) toast(now ? 'Downloading.' : 'Added to the queue.', 'ok', 2500);
     else if (many) toast(`${r.title}: ${counts(r)}`, 'ok');
@@ -167,6 +167,7 @@ Screens.download = (() => {
       h('span.dim', {}, e.live ? 'Live' : clock(e.duration)), h('span.' + label[e.state][1], {}, label[e.state][0]))));
     const card = h('div.card', {}, h('div.row', {},
       h('div.grow', {}, h('b.amber.cut', {}, r.title || 'Results'), h('div', {}, isSearch ? plural(r.entries.length, 'result') : counts(r)),
+        r.incomplete ? h('div.amber', { role: 'status' }, r.incomplete) : null,
         n(r, 'check') ? h('div.dim', {}, 'The ones to compare are checked against your files before they download. The ones you have are skipped.') : null,
         !choose && h('div.dim', {}, r.entries.some(wanted) ? `${n(r, 'check') ? 'They are' : 'The new ones are'} ${now ? 'downloading' : 'in the queue'}.` : 'Nothing new to download.')),
       get, h('button.x', { title: 'Close', onclick: () => found.replaceChildren() }, '✕')));
