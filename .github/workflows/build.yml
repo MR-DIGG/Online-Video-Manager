@@ -32,6 +32,15 @@ jobs:
       - name: Install ffmpeg (for the tests that make real videos)
         run: choco install ffmpeg --no-progress -y
 
+      - name: Install the helper programs the way the app does
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP "ovm-tools"
+          $env:PYTHONPATH = "src"
+          python -m ovm.downloads.tools $bin
+          if ($LASTEXITCODE -ne 0) { throw "a helper program could not be installed" }
+          $bin >> $env:GITHUB_PATH
+
       - name: Unit tests
         run: python -m pytest -q tests
 

@@ -15,11 +15,9 @@ import os
 import re
 import unicodedata
 from bisect import bisect_left
-from dataclasses import dataclass
 from urllib.parse import parse_qs, urlparse
 
-from ..core.media import duration as media_duration
-from ..core.media import kind_of
+from ..folder.files import scan_folder
 from .options import AUDIO, VIDEO
 
 NEW, HAVE, PROBABLY = "new", "have", "probably"
@@ -32,41 +30,8 @@ PART = re.compile(r"\((?:\d+h)?\d+m\d\ds-(?:(?:\d+h)?\d+m\d\ds|end)\)")
 FRAGMENT = re.compile(r"\.f\d+[\w-]*$|\.temp$")
 
 
-@dataclass
-class LocalFile:
-    """Stand-in for the Folder tools' MediaFile, until that is there."""
-    path: str
-    size: int
-    duration: float = None
-    width: int = None
-    height: int = None
-    has_video: bool = True
-    has_audio: bool = True
-    problem: str = None
-
-
-def _scan(folder):
-    out = []
-    for top, _dirs, names in os.walk(folder):
-        for name in names:
-            path = os.path.join(top, name)
-            kind = kind_of(path)
-            if kind == "other" or FRAGMENT.search(os.path.splitext(name)[0]):
-                continue
-            try:
-                out.append(LocalFile(path, os.path.getsize(path), media_duration(path),
-                                     has_video=kind == VIDEO))
-            except OSError:
-                pass
-    return out
-
-
 def local_files(folder, job=None):
-    """The finished media files in a folder and its subfolders."""
-    try:
-        from ..folder.files import scan_folder
-    except ImportError:
-        return _scan(folder)
+    """The media files in a folder and its subfolders."""
     return scan_folder(folder, cancelled=(lambda: job.cancelled) if job else None)
 
 
@@ -214,7 +179,9 @@ def match(entries, files, kind=VIDEO, ask=None, converted=False, types=None,
 
     `ask(entries)` gets full details from the site: {index: info}. It is slow,
     so it is called at most once, with only the entries that need it."""
-    files = [f for f in files if f.has_video == (kind == VIDEO) and f.problem != "unfinished"
+    # what a broken file holds is unknown, so its ending has to do
+    files = [f for f in files if f.problem != "unfinished"
+             and (f.has_video == (kind == VIDEO) or f.problem == "broken")
              and (types is None or os.path.splitext(f.path)[1].lower() in types)]
     result = [(NEW, None)] * len(entries)
     free = dict(enumerate(files))

@@ -6,6 +6,7 @@ import os
 import random
 import sys
 import zipfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,7 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from ovm.core import UserError  # noqa: E402
 from ovm.downloads import choices, have, tools  # noqa: E402
 from ovm.downloads.failures import explain  # noqa: E402
-from ovm.downloads.have import HAVE, NEW, PROBABLY, LocalFile, match  # noqa: E402
+from ovm.downloads.have import HAVE, NEW, PROBABLY, match  # noqa: E402
 from ovm.downloads.options import (AUDIO, Options, download_args,  # noqa: E402
                                    name_template, safe_name)
 from ovm.downloads.sites import clean_url  # noqa: E402
@@ -35,7 +36,8 @@ def details(seconds, sizes, sound=1_000_000, exact=True):
 
 
 def local(name, size, duration, h=1080, **kw):
-    return LocalFile("/v/" + name, size, duration, h * 16 // 9, h, **kw)
+    return SimpleNamespace(**dict({"path": "/v/" + name, "size": size, "duration": duration, "height": h,
+                                   "width": h * 16 // 9, "has_video": True, "problem": None}, **kw))
 
 
 def test_the_id_or_the_title_settles_it_without_asking():
@@ -81,6 +83,8 @@ def test_sound_and_unfinished_files_dont_stand_for_videos():
     assert match([entry("abc", "S", 60)], files)[0][0] == NEW
     assert match([entry("abc", "S", 60)], files, AUDIO)[0][0] == HAVE
     assert match([entry("abc", "S", 60)], files, AUDIO, types={".m4a"})[0][0] == NEW
+    broken = [local("S [abc].mp4", 5, None, problem="broken", has_video=False)]
+    assert match([entry("abc", "S", 60)], broken, types={".mp4"})[0][0] == PROBABLY
 
 
 def test_big_folder_of_renamed_videos():
