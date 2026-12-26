@@ -18,6 +18,10 @@ from .jobs import Job, UserError, error_dict
 
 CHUNK = 1024 * 256
 MAX_BODY = 16 * 1024 * 1024
+# A browser opens at most 6 connections to one server, and a playing video holds
+# its connection until the whole answer has arrived. Short answers hand it back
+# quickly; the player asks for the rest when it needs it.
+MAX_PIECE = 1024 * 1024
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
          ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
          ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon",
@@ -225,6 +229,8 @@ class Server:
                             self.send_header("Content-Length", "0")
                             self.end_headers()
                             return
+                    if code == 206:
+                        end = min(end, start + MAX_PIECE - 1)
                     self.send_response(code)
                     if code == 206:
                         self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
