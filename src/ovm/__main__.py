@@ -21,6 +21,8 @@ def main(argv=None):
                    help="open the Multiplay video wall on FOLDER")
     p.add_argument("--smoke-test", action="store_true",
                    help="start up, check everything loaded, then exit")
+    p.add_argument("--serve", metavar="FOLDER", nargs="?", const="",
+                   help="development: no window, print the address to open")
     p.add_argument("--version", action="store_true")
     args, _unknown = p.parse_known_args(argv)
 
@@ -28,6 +30,10 @@ def main(argv=None):
         from . import __version__
         print(__version__)
         return 0
+
+    if args.serve is not None:
+        from .ui.shell import serve
+        return serve(args.serve or None)
 
     if args.multiplay is not None:
         from .player.window import run_player

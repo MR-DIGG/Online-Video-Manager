@@ -1,0 +1,9 @@
+/* Deck colors, shared by every page. Use these names, not new colors. */
+:root {
+  color-scheme: dark;
+  --bg: #160f0c; --panel: #211510; --field: #2b1a12; --raised: #332015; --line: #3a2517;
+  --amber: #ffb454; --ember: #ff7847; --magenta: #ff3d81; --cream: #f5dfb8;
+  --dim: #c99c6d; --border: #6b4c34; --green: #c8f560; --red: #ff8a7a;
+  --cyan: #7ee0ff; --lilac: #d6a2ff;
+  --mono: Consolas, "Cascadia Mono", "DejaVu Sans Mono", monospace;
+}

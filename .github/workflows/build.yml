@@ -40,6 +40,7 @@ jobs:
             --icon assets/icon.ico `
             --paths src `
             --add-data "src/ovm/player/web;player/web" `
+            --add-data "src/ovm/ui/web;ui/web" `
             --add-data "assets;assets" `
             --collect-submodules webview `
             run.py
