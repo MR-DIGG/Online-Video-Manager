@@ -49,6 +49,8 @@ class Site:
         self.lists = {"mix": ["aaa1", "bbb2", "ccc3"]}
         self.errors = {}
         self.no_sizes = False
+        self.no_reading = None
+        self.equal = False
         self.slow = 0
         self.hits = []
         self.live = None
@@ -84,6 +86,8 @@ class Site:
                             for v in site.lists[p[2]]]}).encode())
                     if p[0] == "live":
                         return self.file(os.path.join(site.live, p[1]))
+                    if p[0] == "file" and site.no_reading and site.no_reading in p[1]:
+                        return self.reply(b"no", "text/plain", 403)
                     if p[0] in ("file", "browser"):
                         if p[0] == "browser" and not self.headers.get("Sec-Ch-Ua"):
                             return self.reply(b"no robots", "text/plain", 403)
@@ -220,7 +224,7 @@ def states(found):
 def test_same_playlist_again_fetches_only_the_new_entry(app, site):
     url = site.url + "/list/mix"
     first = look(app, url)
-    assert first["kind"] == "playlist" and first["counts"] == {"new": 3, "have": 0, "probably": 0}
+    assert first["kind"] == "playlist" and first["counts"] == {"new": 3, "have": 0, "probably": 0, "check": 0}
     app.call("downloads.add", {"entries": first["entries"]})
     items = finish(app)
     assert [i["state"] for i in items] == ["done"] * 3, items
@@ -246,13 +250,13 @@ def test_same_playlist_again_fetches_only_the_new_entry(app, site):
 
 
 def test_unclear_ones_are_left_for_the_person(app, site):
-    site.no_sizes = True
+    site.no_reading = "ccc3"
     shutil.copy(site.media / "ccc3-360.mp4", app.work / "x.mp4")
     app.call("downloads.add", {"entries": [site.url + "/list/mix"]})
     items = finish(app)
-    assert items[0]["counts"] == {"new": 2, "have": 0, "probably": 1}
+    assert items[0]["counts"] == {"new": 2, "have": 0, "probably": 1, "check": 0}
     assert [e["id"] for e in items[0]["probably"]] == ["ccc3"]
-    assert site.fetched() == ["aaa1", "bbb2"]
+    assert not any("ccc3" in n for n in names(app))
 
 
 def test_one_video_is_not_fetched_twice(app, site):
@@ -452,3 +456,39 @@ def test_nothing_is_written_about_the_downloads(app, site, tmp_path):
     assert not os.path.exists(temp)
     left = [f for d, _, fs in os.walk(tmp_path / "data") for f in fs]
     assert left == [] and names(app) == ["First： song？ [aaa1].mp4"]
+
+
+def big_list(site, media, app, monkeypatch, here):
+    """A long list with nameless entries. The files here belong to `here`."""
+    monkeypatch.setattr(queue, "AT_ONCE", 0)        # so that the queue does the comparing
+    site.lists["mix"] = list(VIDEOS)
+    for i, v in enumerate(here):
+        ff("-i", media / f"{v}-360.mp4", "-i", media / f"{v}-a.m4a", "-c", "copy", app.work / f"clip {i}.mp4")
+    found = look(app, site.url + "/list/mix")
+    assert found["counts"]["check"] == 4
+    app.call("downloads.add", {"entries": found["entries"]})
+
+
+def test_a_long_list_is_compared_in_the_queue(app, site, media, monkeypatch):
+    saved = []
+    app.downloads.on_saved(lambda path, entry: saved.append(entry["id"]))
+    big_list(site, media, app, monkeypatch, ["ddd4", "bbb2"])
+    items = finish(app)
+    assert {i["title"]: i["text"] for i in items} == {
+        "First: song?": "Done", "Second song": "Already here", "Third song": "Done",
+        "Fourth song": "Already here"}
+    assert sorted(saved) == ["aaa1", "ccc3"] and len(names(app)) == 4
+    # the same list again in this session needs no questions at all
+    site.hits.clear()
+    assert look(app, site.url + "/list/mix")["counts"] == {"new": 0, "have": 4, "probably": 0, "check": 0}
+    assert not [h for h in site.hits if "/api/video" in h or "/file/" in h]
+
+
+def test_nothing_is_downloaded_when_no_sample_matches(app, site, media, monkeypatch):
+    monkeypatch.setattr(queue, "PROBE", 2)
+    ff("-i", media / "aaa1-180.mp4", "-vf", "negate", app.work / "clip.mp4")
+    big_list(site, media, app, monkeypatch, [])
+    finish(app)
+    q = app.call("downloads.queue")
+    assert "None of 2 videos" in q["notice"] and names(app) == ["clip.mp4"]
+    assert [i["state"] for i in finish(app)] == ["done"] * 4 and len(names(app)) == 5

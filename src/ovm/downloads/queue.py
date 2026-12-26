@@ -9,15 +9,18 @@ from urllib.parse import urlparse
 
 from ..core import Cancelled, UserError
 from ..core.jobs import error_dict
-from . import have, tools
+from . import compare, have, tools
 from .failures import WAIT, Failure
 from .options import Options, safe_name
-from .sites import METHOD_NAMES, PLAIN, Control, clean_url, join_parts
+from .sites import METHOD_NAMES, PLAIN, Control, Several, Taken, address, clean_url, join_parts
 
 WAITING, RUNNING, PAUSED, DONE, FAILED = "waiting", "running", "paused", "done", "failed"
 LONGEST_WAIT = 3600     # seconds between tries when a site refuses
 TRIES = 8               # waits in a row before giving up on a site
 PACE = 12               # seconds between videos of a site that has refused before
+AT_ONCE = 40            # videos compared straight away; more than that go through the queue
+PROBE = 60              # videos spread over a long list to see if comparing works at all
+BATCH = 40              # videos asked about per run of the downloader
 SPARE = 500_000_000     # bytes to leave free on the disk
 EMPTY_ENTRY = {"id": None, "site": None, "title": None, "duration": None, "uploader": None,
                "thumb": None, "live": False, "state": "new", "path": None}
@@ -36,6 +39,8 @@ class Hold:
 
 def summary(counts):
     parts = [f"{counts['new']} new", f"{counts['have']} already here"]
+    if counts.get("check"):
+        parts.append(f"{counts['check']} to compare with your files")
     if counts["probably"]:
         parts.append(f"{counts['probably']} probably here")
     return ", ".join(parts)
@@ -56,11 +61,11 @@ class Item:
         self.intent = None          # what a stopped run should become
         self.listed = bool(entry.get("site"))       # came from a list, so it's one video
         self.told = 0
+        self.depth = 0              # lists within lists that led here
 
     def key(self):
-        e, o = self.entry, self.options
-        what = (e.get("site"), str(e["id"])) if e.get("site") and e.get("id") else e["url"]
-        return (what, os.path.normcase(o.folder), o.preset, o.format_id, o.start, o.end)
+        o = self.options
+        return (have.key(self.entry), os.path.normcase(o.folder), o.preset, o.format_id, o.start, o.end)
 
     def to_dict(self):
         e = self.entry
@@ -85,14 +90,21 @@ class Queue:
         self._closed = False
         self._holds = {}            # host -> Hold
         self._notice = None         # why the queue stopped or is waiting
-        self._later = {}            # video -> look-alike files, to compare on its turn
-        self._claimed = set()       # files that already stand for a video
+        self._comparers = {}        # (folder, kind) -> Comparer
+        self._checking = None       # Control of the comparing that is going on
+        self._check = None          # its counts
+        self._on_saved = []
 
     # -------------------------------------------------------------- telling
     def snapshot(self):
         with self._lock:
             return {"items": [i.to_dict() for i in self._items], "running": self._running,
-                    "notice": self._notice}
+                    "notice": self._notice, "check": self._check}
+
+    def on_saved(self, fn):
+        """fn(path, entry) after each finished download, on its thread. For
+        the Folder tools, to mark what has just landed."""
+        self._on_saved.append(fn)
 
     def _tell_queue(self):
         self.app.emit("downloads.queue", self.snapshot())
@@ -125,12 +137,13 @@ class Queue:
                             str(e.get("url") if isinstance(e, dict) else e))
         return dict(EMPTY_ENTRY, **dict(e, url=clean_url(e["url"])))
 
-    def _insert(self, entries, o, at=None, group=None, title=None):
+    def _insert(self, entries, o, at=None, group=None, title=None, depth=0):
         """Add entries that aren't waiting or running already."""
         taken = {i.key(): i for i in self._items if i.state in (WAITING, RUNNING, PAUSED)}
         out, fresh = [], []
         for e in entries:
             item = Item(f"d{next(self._ids)}", e, o, group, title)
+            item.depth = depth
             same = taken.get(item.key())
             if same is None:
                 taken[item.key()] = item
@@ -161,12 +174,17 @@ class Queue:
             self._workers += 1
             threading.Thread(target=self._work, args=(self._workers,), daemon=True).start()
         self._limit = wanted
+        if not self._checking and any(self._to_check(i) for i in self._items):
+            self._checking = Control()
+            threading.Thread(target=self._compare_all, args=(self._checking,), daemon=True).start()
 
     def stop(self):
         """Stop everything. What was running waits, and carries on from where
         it was the next time."""
         with self._lock:
             self._running = False
+            if self._checking:
+                self._checking.stop()
             running = [i for i in self._items if i.state == RUNNING]
         self._halt(running, WAITING)
         self._tell_queue()
@@ -248,6 +266,8 @@ class Queue:
     def close(self):
         with self._lock:
             self._closed, self._running = True, False
+            if self._checking:
+                self._checking.stop()
             running = [i for i in self._items if i.state == RUNNING]
             self._wake.notify_all()
         self._halt(running, WAITING)
@@ -297,7 +317,10 @@ class Queue:
         """The next item whose site isn't resting, or how long to wait."""
         now, soonest = time.time(), None
         for i in self._items:
-            if i.state != WAITING:
+            if i.state != WAITING or self._to_check(i):
+                continue
+            c = self._comparers.get(self._place(i.options)) if i.entry.get("compared") else None
+            if c and not c.settled:
                 continue
             hold = self._holds.get(host_of(i))
             if hold is None or hold.until <= now:
@@ -307,7 +330,9 @@ class Queue:
                 self._notice = None
                 return i, None
             soonest = hold.until if soonest is None else min(soonest, hold.until)
-        return None, None if soonest is None else max(0.05, soonest - now)
+        if soonest is None:
+            return None, 60 if self._checking else None
+        return None, max(0.05, soonest - now)
 
     def _rest(self, item, exc):
         """A failure that isn't about this video. True if it was put back to
@@ -451,8 +476,8 @@ class Queue:
             os.makedirs(folder, exist_ok=True)
         again = 0
         if not o.is_part and e.get("id"):
-            here = have.ids_in(folder, o.file_types).get(str(e["id"]))
-            if here and (e["state"] == "new" or e.get("check")) and not o.format_id:
+            here = next(iter(have.find(folder, e, o.file_types)), None)
+            if here and e["state"] in ("new", "check") and not o.format_id:
                 self._change(item, text="Already here", path=here)
                 return None
             while here and os.path.exists(here):    # wanted again: give it its own name
@@ -460,53 +485,150 @@ class Queue:
                 base, ext = os.path.splitext(here)
                 here = f"{base} ({again + 1}){ext}" if again == 1 else \
                     f"{base[:base.rfind(' (')]} ({again + 1}){ext}"
-        if e.get("check") and self._is_here(item):
-            return None
         self._room(item, folder)
         if e.get("live"):
             self._change(item, text="Recording")
-        path, method = self.sites.download(
-            e, o, folder, item.control,
-            lambda **values: self._change(item, **values), again)
+        while True:
+            try:
+                paths, method = self.sites.download(
+                    e, o, folder, item.control,
+                    lambda **values: self._change(item, **values), again)
+                break
+            except Several:
+                self._change(item, text="Looking at the list")
+                found = self.sites.look(e["url"], item.control, o.sign_in, o.format_args(),
+                                        say=lambda text: self._change(item, text=text))
+                return self._expand(item, found)
+            except Taken as exc:
+                if o.is_part or self._is_this(str(exc), item):
+                    self._change(item, text="Already here", path=str(exc))
+                    return None
+                again += 1
+        path = paths[-1]
         self._change(item, path=path, method=method, text="Done",
                      size=os.path.getsize(path) if os.path.isfile(path) else item.size)
+        for fn in self._on_saved:
+            for p in paths:
+                fn(p, dict(e))
         self.app.emit("folder.changed", folder)
 
-    def _is_here(self, item):
-        """The last check for a video that looks like some renamed files. It
-        costs nothing extra, since downloading needs the same details."""
-        e, o = item.entry, item.options
-        files = self._later.get(self._later_key(o, e))
-        if not files:
+    def _is_this(self, path, item):
+        """Does a file that has the name of a new video hold that very video?
+        If that can't be told, no: a second copy is better than a missing one."""
+        o = item.options
+        if item.entry["state"] not in ("new", "check") or o.converts_sound:
             return False
-        self._change(item, text="Comparing with your files")
-        info = self.sites.look(e["url"], item.control, o.sign_in, o.format_args())["info"]
-        if not info:
+        known = self.sites.info(address(item.entry))
+        files = [f for f in have.local_files(o.folder, item.control)
+                 if os.path.normcase(f.path) == os.path.normcase(path)]
+        if not known or not files:
             return False
-        best = None
-        for f in files:
-            if f.path not in self._claimed:
-                state, gap = have.compare(info, f, o.kind, o.converts_sound, self._extras(o))
-                if state == have.HAVE and (best is None or gap < best[0]):
-                    best = gap, f
-        with self._lock:
-            if best is None or best[1].path in self._claimed:
-                return False
-            self._claimed.add(best[1].path)
-        self._change(item, text="Already here", path=best[1].path)
-        return True
+        return compare.Comparer(files, o.kind).check(None, known[0])[0] == compare.HAVE
 
     @staticmethod
-    def _later_key(o, e):
-        return os.path.normcase(o.folder), o.kind, e.get("site"), str(e.get("id"))
+    def _place(o):
+        return os.path.normcase(o.folder), o.kind
 
-    @staticmethod
-    def _extras(o):
-        return 2_000_000 if o.embed_thumb else have.EXTRAS
+    def _to_check(self, item):
+        if item.entry["state"] != "check" or item.options.is_part or item.options.converts_sound:
+            return False
+        c = self._comparers.get(self._place(item.options))
+        return c is not None and not c.off
+
+    def _compare_all(self, control):
+        """Go through the waiting videos that may be among the renamed files.
+        Several share one run of the downloader, which is far quicker than
+        one each. What turns out to be new can be downloaded meanwhile."""
+        done = {"done": 0, "have": 0, "new": 0, "unknown": 0}
+        while True:
+            with self._lock:
+                todo = [i for i in self._items if i.state == WAITING and self._to_check(i)]
+                if not (self._running and todo) or control.cancelled:
+                    self._checking = self._check = None
+                    self._wake.notify_all()
+                    break
+                first = todo[0]
+                place, host = self._place(first.options), host_of(first)
+                c = self._comparers[place]
+                group = [i for i in todo if self._place(i.options) == place and host_of(i) == host]
+                hold = self._holds.get(host)
+                pause = hold.until - time.time() if hold else 0
+                if not c.settled and len(group) > PROBE - c.checked > 0:
+                    step = len(group) / (PROBE - c.checked)
+                    group = [group[int(n * step)] for n in range(PROBE - c.checked)]
+                batch = group[:BATCH]
+                self._check = dict(done, total=done["done"] + len(todo), how=c.how())
+            self.app.emit("downloads.check", self._check)
+            if pause > 0:
+                try:
+                    control.wait(min(pause, 5))
+                except Cancelled:
+                    pass
+                continue
+            self._compare_batch(batch, c, control, done, len(todo))
+            with self._lock:
+                self._judge(c, len(todo) <= len(batch))
+                self._wake.notify_all()
+        self.app.emit("downloads.check", None)
+        self._tell_queue()
+
+    def _compare_batch(self, batch, c, control, done, left):
+        by_id = {i.id: i for i in batch}
+        o = batch[0].options
+        total = done["done"] + left
+        c.say = lambda text: self.app.emit("downloads.check", dict(done, total=total, text=text))
+
+        def each(iid, info):
+            control.check()
+            item = by_id.pop(iid)
+            state, path = c.check(item.key()[0], info)
+            with self._lock:
+                done["done"] += 1
+                done[state] += 1
+                self._check = dict(done, total=total, how=c.how())
+                if state == compare.HAVE:
+                    item.state, item.text, item.path = DONE, "Already here", path
+                    item.percent = 100.0
+                elif item.state == WAITING:
+                    item.text = "New" if state == compare.NEW else "Nothing to compare"
+                item.entry = dict(item.entry, compared=True, state={
+                    compare.HAVE: "have"}.get(state, "new"))
+            self._tell(item)
+            if done["done"] % 5 == 0:
+                self.app.emit("downloads.check", self._check)
+        try:
+            self.sites.details([(i.id, i.entry) for i in batch], control, each,
+                               o.sign_in, o.format_args())
+        except Cancelled:
+            return
+        except Exception as exc:
+            if self._rest(batch[0], exc):
+                self._tell_queue()
+                return
+        with self._lock:        # the site has nothing on these; downloading will say why
+            for item in by_id.values():
+                item.entry = dict(item.entry, state="new", compared=True)
+                done["done"] += 1
+
+    def _judge(self, c, last):
+        """After a first sample: is comparing any use on this site?"""
+        if c.settled or not last and c.checked < PROBE:
+            return
+        c.settled = True
+        if c.matched or c.checked < PROBE:
+            return
+        self._running = False
+        if c.unknown * 2 > c.checked:
+            c.off = True
+            self._notice = ("This site gives nothing to compare your renamed files with. "
+                            "Start again to download everything on the list.")
+        else:
+            self._notice = (f"None of {c.checked} videos from across the list match a file here. "
+                            "Start again to go on.")
 
     def _room(self, item, folder):
         """Stop before the disk is full, not halfway through a video."""
-        known = self.sites.info(item.entry["url"])
+        known = self.sites.info(address(item.entry))
         info = known[0] if known else {}
         size = info.get("filesize") or info.get("filesize_approx") or 0
         # picture and sound are joined into a second copy
@@ -521,43 +643,83 @@ class Queue:
     def _expand(self, item, found):
         """A plain link turned out to be a playlist: queue its new videos."""
         o = item.options
+        if item.depth >= 3:
+            raise Failure("This link leads from one list to the next without end.", "unsupported")
         self._change(item, text="Checking your folder")
         with self._lock:
             item.entry = dict(item.entry, title=found["title"])
         counts = self.compare(found, o, item.control, lambda done, total: self._change(
             item, text=f"Checking {done} of {total} with the site",
             percent=100 * done / total))
-        new = [e for e in found["entries"] if e["state"] == "new"]
+        new = [e for e in found["entries"] if e["state"] in ("new", "check")]
         with self._lock:
             if item not in self._items:
                 return
-            self._insert(new, o, self._items.index(item) + 1, item.id, found["title"])
+            self._insert(new, o, self._items.index(item) + 1, item.id, found["title"],
+                         item.depth + 1)
             item.counts = counts
             item.probably = [e for e in found["entries"] if e["state"] == "probably"]
             item.text = summary(counts)
+            self._staff()
         self._tell_queue()
+        if found.get("incomplete"):     # what was found is queued; trying again gets the rest
+            raise Failure(found["incomplete"], "incomplete")
 
     def compare(self, found, o, control, progress=None):
         """Fill in state and path of the entries. Returns the counts."""
         entries = found["entries"]
-        files = have.local_files(o.folder, control)
+        got, left = have.match(entries, have.local_files(o.folder, control), o.kind, o.file_types)
         control.check()
-        if len(entries) == 1 and found.get("info"):
-            ask = lambda items: {items[0][0]: found["info"]}        # noqa: E731
-        else:
-            ask = lambda items: self.sites.details(                  # noqa: E731
-                items, control, o.sign_in, progress)
-        counts, later = {"new": 0, "have": 0, "probably": 0}, {}
-        got = have.match(entries, files, o.kind, ask, o.converts_sound, o.file_types,
-                         self._extras(o), later)
-        with self._lock:
-            self._claimed.update(path for state, path in got if state == have.HAVE)
-            for n, (e, (state, path)) in enumerate(zip(entries, got)):
-                e["state"], e["path"], e["check"] = state, path, n in later
-                counts[state] += 1
-                if n in later:
-                    self._later[self._later_key(o, e)] = later[n]
+        for e, (state, path) in zip(entries, got):
+            e["state"], e["path"] = state, path
+        todo = [e for e in entries if e["state"] == have.CHECK]
+        if todo and o.converts_sound:       # re-encoded here, so no bytes to compare
+            for e in todo:
+                e["state"] = have.PROBABLY if len(left) >= len(todo) else have.NEW
+        elif todo:
+            c = compare.Comparer(left, o.kind)
+            with self._lock:
+                old = self._comparers.get(self._place(o))
+                if old:                     # what was found out earlier still holds
+                    here = {f.path for f in left}
+                    c.known = {k: p for k, p in old.known.items() if p in here}
+                    c.claimed = {p: k for k, p in c.known.items()}
+                    c.fits, c.matched, c.by_bytes = old.fits, old.matched, old.by_bytes
+                    c.settled, c.off = old.settled, old.off
+                self._comparers[self._place(o)] = c
+            for e in todo:
+                path = c.known.get(have.key(e))
+                if path:
+                    e["state"], e["path"] = have.HAVE, path
+            todo = [e for e in todo if e["state"] == have.CHECK]
+            if len(todo) <= AT_ONCE:
+                self._compare_now(todo, c, found, o, control, progress)
+        counts = {"new": 0, "have": 0, "probably": 0, "check": 0}
+        for e in entries:
+            counts[e["state"]] += 1
         return counts
+
+    def _compare_now(self, todo, c, found, o, control, progress):
+        count = [0]
+
+        def each(n, info):
+            e = todo[n]
+            state, path = c.check(have.key(e), info)
+            e["state"] = have.PROBABLY if state == compare.UNKNOWN else state
+            e["path"] = path
+            count[0] += 1
+            if progress:
+                progress(count[0], len(todo))
+        if found.get("info") and len(todo) == 1:
+            each(0, found["info"])
+            return
+        try:
+            self.sites.details(list(enumerate(todo)), control, each, o.sign_in, o.format_args())
+        except UserError:
+            pass            # the site refuses; what it didn't tell stays unsure
+        for e in todo:
+            if e["state"] == have.CHECK:
+                e["state"] = have.PROBABLY
 
     def _need_tools(self, item):
         for name in tools.missing(["yt-dlp", "ffmpeg", "deno"]):

@@ -38,6 +38,7 @@ def register(app):
             100 * done / total, f"Checking {done} of {total} with the site"))
         return {"kind": kind or found["kind"], "title": found["title"], "url": url,
                 "entries": found["entries"], "counts": counts, "gone": found["gone"],
+                "incomplete": found["incomplete"],
                 "big": len(found["entries"]) >= BIG}
 
     def _tools(job):

@@ -8,6 +8,10 @@ from ..core import media
 from ..util import IS_WINDOWS, SUBPROC_FLAGS
 
 
+# Many helpers may run for hours, so whatever the person is doing goes first.
+QUIET = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+
+
 def start(cmd, stdin=False, merge=False, cwd=None):
     """Start a program and read its output as text. Its error output is a
     second pipe, or goes with the rest when merge is set."""
@@ -17,7 +21,7 @@ def start(cmd, stdin=False, merge=False, cwd=None):
         stderr=subprocess.STDOUT if merge else subprocess.PIPE,
         stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
         text=True, encoding="utf-8", errors="replace", bufsize=1, cwd=cwd,
-        env=env, creationflags=SUBPROC_FLAGS, start_new_session=not IS_WINDOWS)
+        env=env, creationflags=SUBPROC_FLAGS | QUIET, start_new_session=not IS_WINDOWS)
 
 
 def kill_tree(proc):

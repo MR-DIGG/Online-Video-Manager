@@ -16,7 +16,7 @@ REASONS = [
      "This hasn't started yet. Try again once it is on.", "retry"),
     ("robot_check", r"confirm you.{0,3}re not a (?:ro)?bot|captcha",
      "The site wants proof that you are a person. Wait a while, or allow your sign-in.", "sign_in"),
-    ("too_many", r"HTTP Error 429|Too Many Requests|rate.?limit|not available, try again later",
+    ("too_many", r"HTTP Error 429|Too Many Requests|rate.?limit|available, try again later",
      "The site wants a break after so many videos.", "retry"),
     ("age", r"confirm your age|age.?restrict|inappropriate for some users",
      "This video is age limited, so the site needs your sign-in.", "sign_in"),

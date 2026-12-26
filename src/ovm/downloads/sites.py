@@ -23,8 +23,8 @@ from urllib.parse import parse_qs, urlparse
 from ..core import Cancelled, UserError
 from ..core.media import VIDEO_EXTS, find_tool
 from ..util import SUBPROC_FLAGS
-from . import tools
-from .failures import FINAL, NEEDS_SIGN_IN, Failure, explain
+from . import have, tools
+from .failures import FINAL, NEEDS_SIGN_IN, WAIT, Failure, explain
 from .options import VIDEO, download_args, sign_in_args
 from .proc import kill_tree, start
 
@@ -34,7 +34,8 @@ METHOD_NAMES = {PLAIN: "", BROWSER: "browser look", SIGN_IN: "your sign-in",
 INFO_LIFE = 20 * 60         # addresses in a video's details run out after a while
 INFO_KEEP = 40              # details are big, so only the latest are held
 # Once a site says this, asking about the next video only makes it worse
-REFUSED = re.compile(r"not a (?:ro)?bot|HTTP Error 429", re.I)
+REFUSED = re.compile(r"not a (?:ro)?bot|HTTP Error 429|try again later", re.I)
+LIST_BEGINS = re.compile(r"\[download\] Downloading (?:playlist|multi_video): ")
 GONE = {"[private video]", "[deleted video]", "[unavailable video]"}
 PROGRESS = ("download:OVMP|%(progress.status)s|%(progress.downloaded_bytes)s|"
             "%(progress.total_bytes,progress.total_bytes_estimate)s|"
@@ -43,6 +44,14 @@ STEPS = (("[Merger]", "Joining picture and sound"), ("[ExtractAudio]", "Saving t
          ("[VideoConvertor]", "Converting"), ("[EmbedThumbnail]", "Adding the picture"),
          ("[EmbedSubtitle]", "Adding subtitles"), ("[SplitChapters]", "Splitting into chapters"),
          ("[ModifyChapters]", "Removing sponsor segments"), ("[Fixup", "Finishing"))
+
+
+class Several(Exception):
+    """What was meant to be one video turned out to be a list."""
+
+
+class Taken(Exception):
+    """The name for the new file belongs to a file that was here before."""
 
 
 class Control:
@@ -128,6 +137,12 @@ def entry_from(info):
             "state": "new", "path": None}
 
 
+def address(e):
+    """Where a video's details are kept in memory. Several videos can share
+    one page."""
+    return f"{e['url']}#{e['number']}" if e.get("number") else e["url"]
+
+
 class Sites:
     def __init__(self):
         self._temp = None
@@ -171,7 +186,8 @@ class Sites:
             cmd += sign_in_args(sign_in)
         return cmd
 
-    def _json_lines(self, cmd, control, text=None, each=None, give_up=None):
+    def _json_lines(self, cmd, control, text=None, each=None, give_up=None,
+                    keep=True):
         """Run yt-dlp and return (its JSON lines, its error output). An error
         line that matches give_up ends it early."""
         control.check()
@@ -193,11 +209,13 @@ class Sites:
             for line in proc.stdout:
                 if line.startswith("{"):
                     try:
-                        out.append(json.loads(line))
+                        got = json.loads(line)
                     except ValueError:
                         continue
+                    if keep:
+                        out.append(got)
                     if each:
-                        each(out[-1])
+                        each(got)
             proc.wait()
             reader.join(5)
         finally:
@@ -269,19 +287,34 @@ class Sites:
 
     # ---------------------------------------------------------------- look
     def look(self, url, control, sign_in=None, fmt=(), each=None, say=None):
-        """What a link holds: {title, kind, url, entries, info, method, gone}.
-        `info` is the full detail when it is a single video."""
+        """What a link holds: {title, kind, url, entries, info, method, gone,
+        incomplete}. `info` is the full detail when it is a single video, and
+        `incomplete` a sentence when the site stopped partway through a list."""
         cached = self.info(url)
         if cached:
             return self._one(url, *cached)
+        broken = []
+
+        def listed(cmd):
+            """Run it, and once more if the list broke off."""
+            broken.clear()
+            got, errors = self._json_lines(cmd, control, each=each)
+            if got and _broke(errors) and explain(errors).code not in ("robot_check", "too_many"):
+                if say:
+                    say("The list stopped early, trying again")
+                control.wait(3)
+                again, problems = self._json_lines(cmd, control, each=each)
+                if len(again) >= len(got):
+                    got, errors = again, problems
+            if got and _broke(errors):
+                broken.append(explain(errors))
+            return got, errors
 
         def attempt(method):
             if method == SECOND:
                 return self._gallery_look(url, control)
-            got, errors = self._json_lines(
-                self.base(method, sign_in) + list(fmt)
-                + ["-j", "--flat-playlist", "--ignore-no-formats-error", "--", url],
-                control, each=each)
+            got, errors = listed(self.base(method, sign_in) + list(fmt)
+                                 + ["-j", "--flat-playlist", "--ignore-no-formats-error", "--", url])
             if not got:
                 raise explain(errors)
             if len(got) == 1 and not _usable(got[0]):
@@ -299,20 +332,25 @@ class Sites:
         # A YouTube channel lists its tabs (videos, shorts, live) first
         tabs = [g["url"] for g in got if g.get("ie_key") == "YoutubeTab" and g.get("url")]
         if tabs and len(tabs) == len(got):
-            inner, errors = self._json_lines(
-                self.base(method, sign_in) + ["-j", "--flat-playlist", "--"] + tabs,
-                control, each=each)
-            got = inner or got
+            got = listed(self.base(method, sign_in) + ["-j", "--flat-playlist", "--"] + tabs)[0] or got
         entries, seen, gone = [], set(), 0
+        pages = collections.Counter(g.get("webpage_url") for g in got if _whole(g))
         for g in got:
             if str(g.get("title") or "").lower() in GONE:
                 gone += 1
                 continue
             e = entry_from(g)
-            key = (e["site"], e["id"])
-            if e["url"] and key not in seen:
+            whole = _whole(g)
+            if not e["url"] or e["url"] == url and not whole:       # a list that names itself
+                continue
+            if whole and (e["url"] == url or pages[e["url"]] > 1):  # one page, several videos
+                e["number"] = g.get("playlist_index")
+            key = have.key(e)
+            if key not in seen:
                 seen.add(key)
                 entries.append(e)
+                if whole and g.get("formats"):
+                    self.remember(address(e), g, method)
         channel = bool(tabs) or bool(re.search(r"youtube\.com/(@|c/|channel/|user/)", url))
         name = first.get("playlist_channel") or first.get("playlist_uploader") \
             or first.get("channel")
@@ -322,61 +360,63 @@ class Sites:
             for e in entries:
                 e["list"] = title       # for "each playlist in its own folder"
         return {"kind": "channel" if channel else "playlist", "title": title, "url": url,
-                "entries": entries, "info": None, "method": method, "gone": gone}
+                "entries": entries, "info": None, "method": method, "gone": gone,
+                "incomplete": f"The list stopped early, so only its first {len(entries)} videos "
+                              f"are here. {broken[0].message}" if broken else None}
 
     def _one(self, url, info, method):
         e = entry_from(info)
         e["url"] = e["url"] or url
         return {"kind": "live" if e["live"] else "video", "title": e["title"], "url": url,
-                "entries": [e], "info": info, "method": method, "gone": 0}
+                "entries": [e], "info": info, "method": method, "gone": 0,
+                "incomplete": None}
 
-    def details(self, items, control, sign_in=None, progress=None, workers=3):
-        """Full details for several videos: {key: info} from (key, entry)."""
-        out, todo, lock = {}, [], threading.Lock()
-        for key, e in items:
-            known = self.info(e["url"])
-            if known:
-                out[key] = known[0]
-            else:
-                todo.append((key, e))
-        total, count = len(todo), [0]
-        chunks = [c for c in (todo[i::workers] for i in range(workers)) if c]
+    def details(self, items, control, each, sign_in=None, fmt=(), workers=2):
+        """Full details for several videos, (key, entry). each(key, info) is
+        called from `workers` threads as they come in. Videos the site has
+        nothing on are left out; a site that refuses raises its Failure."""
         problems = []
 
         def run(chunk):
-            keys = {}
-            for key, e in chunk:
-                keys[str(e["id"])] = keys[e["url"]] = (key, e)
-
-            def each(info):
-                hit = keys.get(str(info.get("id"))) or keys.get(info.get("original_url"))
-                if hit:
-                    with lock:
-                        out[hit[0]] = info
-                        count[0] += 1
-                        self.remember(hit[1]["url"], info, method)
-                    if progress:
-                        progress(count[0], total)
-            host = urlparse(chunk[0][1]["url"]).hostname
-            method = self._works.get(host, PLAIN)
+            urls = {key: e["url"] for key, e in chunk}
+            keys = {url: key for key, url in urls.items()}
+            method = self._works.get(urlparse(chunk[0][1]["url"]).hostname, PLAIN)
             if method == SECOND:
                 return
+
+            def got(info):
+                key = keys.get(info.get("original_url"))
+                if key is not None and not info.get("playlist_id") \
+                        and not str(info.get("_type") or "").startswith("url"):
+                    self.remember(urls[key], info, method)
+                    each(key, info)
             try:
-                self._json_lines(self.base(method, sign_in)
-                                 + ["-j", "--no-playlist", "--ignore-errors",
-                                    "--ignore-no-formats-error", "-a", "-"], control,
-                                 text="".join(e["url"] + "\n" for _, e in chunk), each=each,
-                                 give_up=REFUSED)
-            except (Cancelled, UserError, OSError) as exc:
+                _, errors = self._json_lines(
+                    self.base(method, sign_in) + list(fmt)
+                    + ["-j", "--no-playlist", "--flat-playlist", "--ignore-errors", "--ignore-no-formats-error",
+                       "-a", "-"], control, text="".join(u + "\n" for u in urls.values()),
+                    each=got, give_up=REFUSED, keep=False)
+                why = explain(errors) if errors else None
+                if why and why.code in WAIT:
+                    problems.append(why)
+            except Exception as exc:
                 problems.append(exc)
-                control.stop() if isinstance(exc, Cancelled) else None
-        threads = [threading.Thread(target=run, args=(c,), daemon=True) for c in chunks]
+        todo = []
+        for key, e in items:
+            known = self.info(address(e))
+            if known:
+                each(key, known[0])
+            elif not e.get("number"):
+                todo.append((key, e))
+        threads = [threading.Thread(target=run, args=(todo[i::workers],), daemon=True)
+                   for i in range(workers) if todo[i::workers]]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
         control.check()
-        return out
+        if problems:
+            raise problems[0]
 
     # ------------------------------------------------- details held in memory
     def info(self, url):
@@ -401,21 +441,23 @@ class Sites:
     # ------------------------------------------------------------ download
     def download(self, entry, options, folder, control, report, again=0):
         """Download one video. report(**changes) gets percent, speed, eta,
-        size, text and parts. Returns (path or None, method)."""
+        size, text and parts. Returns (paths, method): a page that only the
+        second downloader knows can hold several videos."""
         url = entry["url"]
 
         def attempt(method):
             if method == SECOND:
-                return self._gallery_get(url, options, folder, control, report)
-            return self._ytdlp_get(entry, options, folder, control, report, again, method)
+                return self._gallery_get(entry, options, folder, control, report, again)
+            return [self._ytdlp_get(entry, options, folder, control, report, again, method)]
 
         return self.ladder(url, options.sign_in, attempt, control,
                            lambda text: report(text=text))
 
     def _ytdlp_get(self, entry, options, folder, control, report, again, method):
         url = entry["url"]
-        known = self.info(url)
+        known = self.info(address(entry))
         info = known[0] if known and known[1] == method else None
+        before = {os.path.normcase(n) for n in os.listdir(folder)}
         cmd = self.base(method, options.sign_in) + download_args(
             options, folder, again, entry.get("live"), entry.get("duration"), entry.get("name"))
         if entry.get("referer"):
@@ -425,6 +467,8 @@ class Sites:
                 "--print", "after_move:OVMF|%(filepath)j"]
         # The details were just fetched, so hand them over instead of asking
         # the site again. yt-dlp falls back to the link if they have run out.
+        if entry.get("number") and not info:
+            cmd += ["--playlist-items", str(entry["number"])]
         cmd += ["--load-info-json", "-"] if info else ["--", url]
         proc = start(cmd, stdin=bool(info), merge=True)
         control.add(proc)
@@ -448,6 +492,8 @@ class Sites:
                     continue
                 if not line:
                     continue
+                if not entry.get("number") and LIST_BEGINS.match(line):
+                    raise Several()
                 tail.append(line)
                 m = re.match(r"\[download\] Destination: (.+)", line)
                 if m:
@@ -461,8 +507,10 @@ class Sites:
             control.drop(proc)
         control.check()
         if proc.returncode or not path:
-            self.forget(url)
+            self.forget(address(entry))
             raise explain("\n".join(tail))
+        if os.path.normcase(os.path.basename(path)) in before:
+            raise Taken(path)       # it saved nothing: another file has this name
         return path
 
     # ---------------------------------------------------------- gallery-dl
@@ -507,26 +555,31 @@ class Sites:
              "site": meta.get("category"), "duration": None, "uploader": None, "thumb": None,
              "live": False, "state": "new", "path": None, "files": len(files)}
         return {"kind": "video", "title": title, "url": url, "entries": [e], "info": None,
-                "gone": 0}
+                "gone": 0, "incomplete": None}
 
-    def _gallery_get(self, url, options, folder, control, report):
+    def _gallery_get(self, entry, options, folder, control, report, again):
+        url = entry["url"]
         if options.kind != VIDEO or options.is_part:
             raise Failure("Only whole videos can be downloaded from this site.",
                           "unsupported", "", None)
-        cmd = self._gallery() + ["-D", folder, "--no-mtime",
-                                 "-f", "{title|filename:.150} [{id|filename}].{extension}"]
+        files = entry.get("files") or self._gallery_look(url, control)["entries"][0]["files"]
+        # a post with several videos needs a name for each
+        number = "{num|filename:? (/)/}" if files > 1 else f" ({again + 1})" if again else ""
+        cmd = self._gallery() + ["-D", folder, "--no-mtime", "-f",
+                                 "{title|filename:.150} [{id|filename}]" + number + ".{extension}"]
         if options.limit_rate:
             cmd += ["--limit-rate", str(options.limit_rate)]
         report(text="Downloading with the second downloader", percent=None)
         proc = start(cmd + ["--", url], merge=True)
         control.add(proc)
-        paths, tail = [], collections.deque(maxlen=60)
+        paths, old, tail = {}, 0, collections.deque(maxlen=60)
         try:
             for line in proc.stdout:
                 line = line.strip()
                 path = line[2:] if line.startswith("# ") else line
                 if os.path.isabs(path) and os.path.isfile(path):
-                    paths.append(path)
+                    old += line.startswith("# ") and path not in paths
+                    paths[path] = True
                 elif line:
                     tail.append(line)
             proc.wait()
@@ -536,7 +589,12 @@ class Sites:
         control.check()
         if proc.returncode or not paths:
             raise explain("\n".join(tail) or "No media found")
-        return paths[-1]
+        if files == 1 and old:
+            raise Taken(list(paths)[0])
+        if len(paths) < files:
+            raise Failure(f"Only {len(paths)} of the {files} videos on this page could be saved.",
+                          "unknown", "\n".join(tail))
+        return list(paths)
 
 
 class Meter:
@@ -589,6 +647,15 @@ def _float(x):
 def _usable(info):
     """Has something to download, or is a list entry that points elsewhere."""
     return bool(info.get("formats") or info.get("url") or info.get("entries"))
+
+
+def _whole(info):
+    """The video itself, rather than a link to its page."""
+    return not str(info.get("_type") or "video").startswith("url")
+
+
+def _broke(errors):
+    return bool(re.search(r"^ERROR:", errors, re.M))
 
 
 def _feed(proc, text):
