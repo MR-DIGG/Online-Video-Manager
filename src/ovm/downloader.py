@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import urllib.request
 from urllib.parse import parse_qs, urlparse
 
@@ -71,6 +72,113 @@ def canonical_url(url, allow_playlists):
     return url
 
 
+# ---------------------------------------------------- never download twice
+# Finished downloads are named "Title [id].ext". Half-finished ones look like
+# "Title [id].f137.mp4" or "Title [id].mp4.part", which this doesn't match.
+SAVED_RE = re.compile(r"\[([^\[\]]+)\]\.([A-Za-z0-9]+)$")
+VIDEO_OUT = {"mp4", "mkv", "webm", "mov", "m4v", "flv", "avi", "ts", "3gp"}
+AUDIO_OUT = {"opus", "ogg", "m4a", "mp3", "aac", "flac", "wav", "mka"}
+
+
+def preset_exts(preset):
+    """File types that count as "already have it" for a format preset."""
+    args = FORMAT_PRESETS[preset]
+    if "-x" not in args:
+        return VIDEO_OUT
+    if "--audio-format" in args:
+        return {args[args.index("--audio-format") + 1]}
+    return AUDIO_OUT
+
+
+def saved_ids(folder, exts):
+    """Ids of the finished downloads sitting in a folder."""
+    ids = set()
+    try:
+        for name in os.listdir(folder):
+            m = SAVED_RE.search(name)
+            if m and m.group(2).lower() in exts:
+                ids.add(m.group(1))
+    except OSError:
+        pass
+    return ids
+
+
+def lookup_cmd(base, url, playlists):
+    """Command that lists what a link contains without downloading it."""
+    return list(base) + [
+        "--encoding", "utf-8", "--no-warnings", "--ignore-errors",
+        "--flat-playlist", "--yes-playlist" if playlists else "--no-playlist",
+        "--print", "%(ie_key)s\t%(extractor_key)s\t%(_type)s\t%(id)s", url]
+
+
+def parse_lookup(lines):
+    """(site, id) for each listed video, or None where the site doesn't say
+    up front (yt-dlp only finds out once it opens that entry)."""
+    out = []
+    for line in lines:
+        parts = line.rstrip("\r\n").split("\t")
+        if len(parts) != 4:
+            continue
+        ie, extractor, kind, vid = parts
+        if ie == "NA" and not kind.startswith("url"):
+            ie = extractor
+        out.append(None if "NA" in (ie, vid) else (ie.lower(), vid))
+    return out
+
+
+def known_entry(url):
+    """(site, id) when a canonical link already names exactly one video."""
+    m = re.fullmatch(r"https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{11})", url)
+    return ("youtube", m.group(1)) if m else None
+
+
+class ActiveDownloads:
+    """Which videos the running jobs are fetching, so that two jobs (say, a
+    playlist and a single link from it) never fetch the same one."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._jobs = {}      # job -> set of (folder, site, id)
+
+    def claim(self, job, folder, exts, entries):
+        """Reserve entries for a job. Returns (on_disk, elsewhere): the ones to
+        skip because the folder has them or another job is fetching them."""
+        folder = os.path.normcase(os.path.abspath(folder))
+        with self._lock:
+            have = saved_ids(folder, exts)
+            busy = set().union(*(v for k, v in self._jobs.items() if k != job))
+            on_disk, elsewhere, mine = [], [], set()
+            for e in dict.fromkeys(e for e in entries if e):
+                if e[1] in have:
+                    on_disk.append(e)
+                elif (folder, *e) in busy:
+                    elsewhere.append(e)
+                else:
+                    mine.add((folder, *e))
+            self._jobs[job] = mine
+            return on_disk, elsewhere
+
+    def release(self, job):
+        with self._lock:
+            self._jobs.pop(job, None)
+
+
+def kill_tree(proc):
+    """Stop yt-dlp and everything it started. yt-dlp.exe runs its real work
+    in a child process; ending only the parent leaves that one downloading."""
+    if proc.poll() is not None:
+        return
+    try:
+        if IS_WINDOWS:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=15,
+                           creationflags=SUBPROC_FLAGS)
+        if proc.poll() is None:
+            proc.terminate()
+    except Exception:
+        pass
+
+
 YTDLP_EXE_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 
 
@@ -122,10 +230,11 @@ def ytdlp_version(cmd):
     return r.stdout.strip()
 
 
-def build_cmd(base, preset, workdir, playlists, embed_thumb, url):
+def build_cmd(base, preset, workdir, playlists, embed_thumb, url,
+              skip_file=None):
     cmd = list(base)
     cmd += FORMAT_PRESETS[preset]
-    cmd += ["--newline", "--no-colors",
+    cmd += ["--newline", "--no-colors", "--encoding", "utf-8",
             "-N", "4",            # concurrent fragment downloads — big speed win
             "--no-overwrites",    # never re-download to an existing filename
             "-o", "%(title)s [%(id)s].%(ext)s",
@@ -138,6 +247,9 @@ def build_cmd(base, preset, workdir, playlists, embed_thumb, url):
         cmd.append("--no-playlist")
     if embed_thumb:
         cmd.append("--embed-thumbnail")
+    if skip_file:
+        # videos listed here are skipped; yt-dlp also adds each one it finishes
+        cmd += ["--download-archive", skip_file]
     cmd.append(url)
     return cmd
 

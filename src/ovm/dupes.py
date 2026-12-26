@@ -13,10 +13,35 @@ import subprocess
 
 from .util import IS_WINDOWS, SUBPROC_FLAGS, data_dir
 
-VIDEO_ID_RE = re.compile(r"\[([A-Za-z0-9_-]{8,})\]")
+# The app saves files as "Title [id].ext", so only a tag that ends the name can
+# be an id; brackets earlier on are part of the title.
+VIDEO_ID_RE = re.compile(r"\[([A-Za-z0-9_-]{8,})\]$")
+_DATE_RE = re.compile(r"(19|20)\d\d(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(\d{4}|\d{6})?$")
+_WORD_RE = re.compile(r"\d+(?:[Ff][Pp][Ss]|[Hh][Zz]|bit|[PpKkx])?|[A-Z]+(?![a-z])|[A-Z]?[a-z]+",
+                      re.ASCII)
+AUDIO_EXTS = {".mp3", ".m4a", ".opus", ".ogg", ".wav", ".flac", ".aac"}
+
+
+def video_id(name):
+    """The video id a file name ends with, or None. Tags people write
+    ([OFFICIAL], [Remastered-2009], [1080p60fps], [20240115]) are not ids:
+    they split into a few long words or numbers, while a real id is a jumble.
+    When unsure this says None, and the content checks decide instead."""
+    m = VIDEO_ID_RE.search(os.path.splitext(name)[0])
+    if not m:
+        return None
+    tag = m.group(1)
+    if tag.isdigit():
+        return None if _DATE_RE.match(tag) else tag
+    words = _WORD_RE.findall(tag)
+    # YouTube ids are 11 characters, so be less quick to reject those
+    wordy = 3.0 if len(tag) == 11 else 2.2
+    if not words or sum(map(len, words)) / len(words) >= wordy:
+        return None
+    return tag
 
 MEDIA_EXTS = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".m4v", ".ts",
-              ".mp3", ".m4a", ".opus", ".ogg", ".wav", ".flac", ".aac"}
+              *AUDIO_EXTS}
 
 
 def probe_media(path):
@@ -163,9 +188,8 @@ def find_dupe_groups(files, media=None, ignored=None):
     Returns {name: (group_index, confident)} for every file in a dupe group.
 
     Evidence that links two files (confident):
-      - same yt-dlp video id tag  [xxxxxxxxxxx]  in the filename — this is
-        an extracted VIDEO ID, not a name comparison; two different videos
-        can never share one
+      - same yt-dlp video id tag  [xxxxxxxxxxx]  ending the filename (see
+        video_id) — an extracted VIDEO ID, not a name comparison
       - byte-identical content (same size + same head/tail hash)
       - CONTENT MATCH: same duration AND matching perceptual frame hashes —
         catches the same video at different resolutions under unrelated names
@@ -207,10 +231,11 @@ def find_dupe_groups(files, media=None, ignored=None):
 
     by_size = {}
     for name, path, size in files:
-        stem = os.path.splitext(name)[0]
-        m = VIDEO_ID_RE.search(stem)
-        if m:
-            add_key(("id", m.group(1)), name)
+        vid = video_id(name)
+        if vid:
+            # an mp3 and an mp4 of the same video are both wanted, not dupes
+            audio = os.path.splitext(name)[1].lower() in AUDIO_EXTS
+            add_key(("id", audio, vid), name)
         by_size.setdefault(size, []).append((name, path))
     # byte-identical pass (only same-size files are candidates)
     for size, group in by_size.items():

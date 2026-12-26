@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import queue as thread_queue
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -19,8 +20,10 @@ from .theme import (AMBER, BG, BG_FIELD, BG_PANEL, BG_RAISED, CREAM, DIM, DIMMER
                     FONT_TITLE, GREEN, MAGENTA, RED, SASH)
 from .util import (IS_WINDOWS, SUBPROC_FLAGS, Settings, human_size, open_path,
                    resource_path, self_command)
-from .downloader import (DL_RE, FORMAT_PRESETS, build_cmd, canonical_url,
-                         rate_to_bytes, update_ytdlp, ytdlp_cmd, ytdlp_version)
+from .downloader import (DL_RE, FORMAT_PRESETS, ActiveDownloads, build_cmd,
+                         canonical_url, kill_tree, known_entry, lookup_cmd,
+                         parse_lookup, preset_exts, rate_to_bytes, update_ytdlp,
+                         ytdlp_cmd, ytdlp_version)
 from .dupes import (CACHE_FILE, CACHE_MAX_ENTRIES, LEGACY_CACHE_FILE, MEDIA_EXTS,
                     SCAN_WORKERS, cache_key, find_dupe_groups, frame_hashes,
                     probe_media, send_to_trash)
@@ -61,6 +64,7 @@ class MainWindow(tk.Tk):
         self.jobs_lock = threading.Lock()
         self.procs = {}              # iid -> Popen of running jobs
         self.procs_lock = threading.Lock()
+        self.active = ActiveDownloads()   # what the running jobs are fetching
         self.stop_requested = False
         self.updating = False
         self.job_speeds = {}         # iid -> bytes/s of currently running jobs
@@ -107,9 +111,14 @@ class MainWindow(tk.Tk):
         """Used by the automatic build check: the window came up, the
         player page is bundled, then quit cleanly."""
         self.update_idletasks()
+        b = self.batch_btn
+        batch_visible = self.winfo_containing(
+            b.winfo_rootx() + b.winfo_width() // 2,
+            b.winfo_rooty() + b.winfo_height() - 2) is b
         ok = (self.winfo_exists() and self.file_tree.winfo_ismapped()
+              and batch_visible
               and os.path.isfile(resource_path("player", "web", "multiplay.html")))
-        print(f"main smoke: ok={bool(ok)}", flush=True)
+        print(f"main smoke: ok={bool(ok)} batch_visible={batch_visible}", flush=True)
         self.smoke_ok = bool(ok)
         self.destroy()
 
@@ -246,11 +255,35 @@ class MainWindow(tk.Tk):
         # left — file browser
         files_outer, files = self._panel(self.hpaned, "DIRECTORY CONTENTS", "◈")
         self.hpaned.add(files_outer, minsize=230, stretch="always")
+        # footer and command rows, from the bottom up (see the queue panel)
+        foot = tk.Frame(files, bg=BG_PANEL)
+        foot.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
+        self.file_count_lbl = tk.Label(foot, text="", font=FONT_MONO_S,
+                                       bg=BG_PANEL, fg=DIM, anchor="w")
+        self.file_count_lbl.pack(side="left", fill="x", expand=True)
+        cmd2 = tk.Frame(files, bg=BG_PANEL)
+        cmd2.pack(side="bottom", fill="x", padx=10, pady=(0, 4))
+        self._neon_button(cmd2, "# RELABEL", self._relabel,
+                          color=GREEN).pack(side="left", padx=(76, 0))
+        self._neon_button(cmd2, "⚙", self._relabel_settings).pack(side="left",
+                                                                  padx=(3, 0))
+        self._neon_button(cmd2, "⌫ CACHE", self._clear_cache,
+                          color=DIM).pack(side="right")
+        cmd = tk.Frame(files, bg=BG_PANEL)
+        cmd.pack(side="bottom", fill="x", padx=10, pady=(2, 2))
+        tk.Label(cmd, text="≫ COMMANDS", font=FONT_MONO_S, bg=BG_PANEL,
+                 fg=MAGENTA).pack(side="left")
+        self.dupe_btn = self._neon_button(cmd, "⧉ MARK DUPES", self._toggle_dupes)
+        self.dupe_btn.pack(side="left", padx=(10, 0))
+        self._neon_button(cmd, "✂ DELETE DUPES", self._delete_dupes,
+                          color=RED).pack(side="left", padx=(6, 0))
+        self._neon_button(cmd, "✕ NOT DUPES", self._ignore_selected,
+                          color=EMBER).pack(side="left", padx=(6, 0))
         tree_wrap = tk.Frame(files, bg=BG_PANEL)
         tree_wrap.pack(fill="both", expand=True, padx=10, pady=(4, 4))
         self.file_tree = ttk.Treeview(tree_wrap, style="Deck.Treeview",
                                       columns=("size", "modified"),
-                                      show="tree headings", selectmode="browse")
+                                      show="tree headings", height=3, selectmode="browse")
         self.file_tree.heading("#0", text="name", anchor="w")
         self.file_tree.heading("size", text="size", anchor="e")
         self.file_tree.heading("modified", text="modified", anchor="w")
@@ -264,30 +297,6 @@ class MainWindow(tk.Tk):
         self.file_tree.pack(side="left", fill="both", expand=True)
         fsb.pack(side="right", fill="y")
         self.file_tree.bind("<Double-1>", self._on_file_double_click)
-        # commands rows
-        cmd = tk.Frame(files, bg=BG_PANEL)
-        cmd.pack(fill="x", padx=10, pady=(2, 2))
-        tk.Label(cmd, text="≫ COMMANDS", font=FONT_MONO_S, bg=BG_PANEL,
-                 fg=MAGENTA).pack(side="left")
-        self.dupe_btn = self._neon_button(cmd, "⧉ MARK DUPES", self._toggle_dupes)
-        self.dupe_btn.pack(side="left", padx=(10, 0))
-        self._neon_button(cmd, "✂ DELETE DUPES", self._delete_dupes,
-                          color=RED).pack(side="left", padx=(6, 0))
-        self._neon_button(cmd, "✕ NOT DUPES", self._ignore_selected,
-                          color=EMBER).pack(side="left", padx=(6, 0))
-        cmd2 = tk.Frame(files, bg=BG_PANEL)
-        cmd2.pack(fill="x", padx=10, pady=(0, 4))
-        self._neon_button(cmd2, "# RELABEL", self._relabel,
-                          color=GREEN).pack(side="left", padx=(76, 0))
-        self._neon_button(cmd2, "⚙", self._relabel_settings).pack(side="left",
-                                                                  padx=(3, 0))
-        self._neon_button(cmd2, "⌫ CACHE", self._clear_cache,
-                          color=DIM).pack(side="right")
-        foot = tk.Frame(files, bg=BG_PANEL)
-        foot.pack(fill="x", padx=12, pady=(0, 8))
-        self.file_count_lbl = tk.Label(foot, text="", font=FONT_MONO_S,
-                                       bg=BG_PANEL, fg=DIM, anchor="w")
-        self.file_count_lbl.pack(side="left", fill="x", expand=True)
         for i, c in enumerate(DUPE_COLORS):
             self.file_tree.tag_configure(f"dupe{i}", foreground=c)
 
@@ -346,11 +355,24 @@ class MainWindow(tk.Tk):
         # queue
         q_outer, q = self._panel(right, "DOWNLOAD QUEUE", "≣")
         q_outer.grid(row=2, column=0, sticky="nsew")
+        # buttons go in before the list: when space is short the list shrinks,
+        # not the buttons
+        qbtns = tk.Frame(q, bg=BG_PANEL)
+        qbtns.pack(side="bottom", fill="x", padx=10, pady=(0, 10))
+        self.batch_btn = self._neon_button(qbtns, "▶▶ RUN BATCH", self._run_batch,
+                                           color=GREEN, big=True)
+        self.batch_btn.pack(side="left")
+        self.stop_btn = self._neon_button(qbtns, "■ STOP", self._stop, color=RED)
+        self.stop_btn.pack(side="left", padx=(8, 0))
+        self._neon_button(qbtns, "REMOVE SEL", self._remove_selected,
+                          color=EMBER).pack(side="right", padx=(6, 0))
+        self._neon_button(qbtns, "CLEAR DONE", self._clear_done,
+                          color=EMBER).pack(side="right")
         q_wrap = tk.Frame(q, bg=BG_PANEL)
         q_wrap.pack(fill="both", expand=True, padx=10, pady=(4, 4))
         self.queue_tree = ttk.Treeview(q_wrap, style="Deck.Treeview",
                                        columns=("progress", "speed", "eta", "status"),
-                                       show="tree headings",
+                                       show="tree headings", height=3,
                                        selectmode="extended")
         self.queue_tree.heading("#0", text="url", anchor="w")
         self.queue_tree.heading("progress", text="prog", anchor="e")
@@ -372,17 +394,6 @@ class MainWindow(tk.Tk):
         self.queue_tree.tag_configure("running", foreground=AMBER)
         self.queue_tree.tag_configure("done", foreground=GREEN)
         self.queue_tree.tag_configure("error", foreground=RED)
-        qbtns = tk.Frame(q, bg=BG_PANEL)
-        qbtns.pack(fill="x", padx=10, pady=(0, 10))
-        self.batch_btn = self._neon_button(qbtns, "▶▶ RUN BATCH", self._run_batch,
-                                           color=GREEN, big=True)
-        self.batch_btn.pack(side="left")
-        self.stop_btn = self._neon_button(qbtns, "■ STOP", self._stop, color=RED)
-        self.stop_btn.pack(side="left", padx=(8, 0))
-        self._neon_button(qbtns, "REMOVE SEL", self._remove_selected,
-                          color=EMBER).pack(side="right", padx=(6, 0))
-        self._neon_button(qbtns, "CLEAR DONE", self._clear_done,
-                          color=EMBER).pack(side="right")
 
         # ── log console (bottom pane of the vertical split) ─────────────
         log_outer, logp = self._panel(self.vpaned, "TRANSMISSION LOG", "▸")
@@ -402,6 +413,14 @@ class MainWindow(tk.Tk):
         for tag, color in (("sys", DIM), ("ok", GREEN), ("err", RED),
                            ("hot", AMBER), ("mag", MAGENTA)):
             self.log.tag_configure(tag, foreground=color)
+
+        # never let the log pane slide over the panels above it
+        self.update_idletasks()
+        top = self.hpaned.winfo_reqheight()
+        self.vpaned.paneconfigure(self.hpaned, minsize=top)
+        fixed = (head.winfo_reqheight() + 18 + wd_outer.winfo_reqheight() + 12
+                 + status.winfo_reqheight() + 4)
+        self.minsize(920, max(640, fixed + top + 6 + 80))
 
         self._log_line(f"▚▚ {APP_NAME} {__version__} online. warm synth hacker mode engaged.", "mag")
 
@@ -956,10 +975,27 @@ class MainWindow(tk.Tk):
             self.job_queue.remove(job)
 
     # -------------------------------------------------------------- download
-    def _build_cmd(self, url):
-        return build_cmd(self._ytdlp_cmd() or ["yt-dlp"], self.format_choice.get(),
-                         self.workdir.get(), self.playlist_mode.get(),
-                         self.embed_thumb.get(), url)
+    def _start_proc(self, iid, cmd, **kw):
+        """Start yt-dlp for a job, registered so that STOP can end it."""
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True,
+                                encoding="utf-8", errors="replace", bufsize=1,
+                                creationflags=SUBPROC_FLAGS, **kw)
+        with self.procs_lock:
+            self.procs[iid] = proc
+        if self.stop_requested:     # STOP was pressed while it was starting
+            kill_tree(proc)
+        return proc
+
+    def _list_entries(self, iid, base, url, playlists):
+        """What a link contains, as (site, id) pairs."""
+        entry = known_entry(url)
+        if entry:
+            return [entry]
+        proc = self._start_proc(iid, lookup_cmd(base, url, playlists),
+                                stderr=subprocess.DEVNULL)
+        entries = parse_lookup(proc.stdout)
+        proc.wait()
+        return entries
 
     def _solo_run(self):
         urls = self._extract_urls(self.url_entry.get())
@@ -1016,14 +1052,34 @@ class MainWindow(tk.Tk):
             self.ui_queue.put(("job_status", (job["iid"], "running", "▸ running")))
             self.ui_queue.put(("status", f"▸ {active} active — {job['url'][:60]}"))
             self.ui_queue.put(("log", (f"▸ START {job['url']}", "hot")))
+            proc = skip_file = None
             try:
-                cmd = self._build_cmd(job["url"])
-                proc = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, bufsize=1,
-                    creationflags=SUBPROC_FLAGS)
-                with self.procs_lock:
-                    self.procs[job["iid"]] = proc
+                base = self._ytdlp_cmd() or ["yt-dlp"]
+                folder = self.workdir.get()
+                preset = self.format_choice.get()
+                playlists = self.playlist_mode.get()
+                entries = self._list_entries(job["iid"], base, job["url"], playlists)
+                on_disk, elsewhere = self.active.claim(
+                    job["iid"], folder, preset_exts(preset), entries)
+                if on_disk:
+                    self.ui_queue.put(("log", (f"↷ skipping {len(on_disk)} already in this folder", "hot")))
+                if elsewhere:
+                    self.ui_queue.put(("log", (f"↷ skipping {len(elsewhere)} another job is downloading", "hot")))
+                skip = on_disk + elsewhere
+                if (skip and len(skip) == len(set(entries))
+                        and not self.stop_requested):
+                    job["status"] = "done"
+                    tally["done"] += 1
+                    self.ui_queue.put(("job_status", (
+                        job["iid"], "done",
+                        "↷ duplicate" if elsewhere else "✓ have it")))
+                    continue
+                fd, skip_file = tempfile.mkstemp(prefix="ovm_skip_", suffix=".txt")
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.writelines(f"{site} {vid}\n" for site, vid in skip)
+                cmd = build_cmd(base, preset, folder, playlists,
+                                self.embed_thumb.get(), job["url"], skip_file)
+                proc = self._start_proc(job["iid"], cmd, stderr=subprocess.STDOUT)
                 for line in proc.stdout:
                     line = line.rstrip()
                     if not line:
@@ -1039,8 +1095,6 @@ class MainWindow(tk.Tk):
                     else:
                         self.ui_queue.put(("log", (line, "sys")))
                 proc.wait()
-                with self.procs_lock:
-                    self.procs.pop(job["iid"], None)
                 if self.stop_requested:
                     job["status"] = "queued"
                     self.ui_queue.put(("job_status", (job["iid"], "queued", "◌ queued")))
@@ -1064,10 +1118,19 @@ class MainWindow(tk.Tk):
             except Exception as exc:
                 job["status"] = "error"
                 tally["err"] += 1
-                with self.procs_lock:
-                    self.procs.pop(job["iid"], None)
                 self.ui_queue.put(("job_status", (job["iid"], "error", "✗ error")))
                 self.ui_queue.put(("log", (f"✗ {exc}", "err")))
+            finally:
+                if proc:
+                    kill_tree(proc)     # only still alive after an error above
+                with self.procs_lock:
+                    self.procs.pop(job["iid"], None)
+                self.active.release(job["iid"])
+                if skip_file:
+                    try:
+                        os.remove(skip_file)
+                    except OSError:
+                        pass
             self.ui_queue.put(("refresh_files", None))
 
     def _stop(self):
@@ -1078,11 +1141,7 @@ class MainWindow(tk.Tk):
         with self.procs_lock:
             procs = list(self.procs.values())
         for proc in procs:
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+            kill_tree(proc)
         self._log_line("■ stop requested…", "err")
 
     # ------------------------------------------------------------ multiplay

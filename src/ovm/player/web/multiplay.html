@@ -61,6 +61,10 @@
                 background: rgba(22,15,12,.8); color: var(--amber); border: 1px solid var(--amber);
                 font-size: 22px; letter-spacing: .12em; padding: 10px 24px; pointer-events: none; opacity: 0; transition: opacity .2s; }
   #pauseBadge.on { opacity: 1; }
+  #endBadge { position: fixed; inset: 0; z-index: 99997; display: none; flex-direction: column; align-items: center;
+              justify-content: center; gap: 10px; color: var(--dim); pointer-events: none; }
+  #endBadge b { color: var(--amber); font-size: 22px; letter-spacing: .06em; }
+  #endBadge.on { display: flex; }
   #hint { position: fixed; bottom: 10px; right: 12px; z-index: 99999; color: var(--dimmer); font-size: 11px; }
 </style>
 </head>
@@ -93,8 +97,11 @@
   </div>
 
   <div id="collageOpts">
+  <label>collage length <span id="lenV">full length</span></label>
+  <input id="len" type="range" min="0" max="1" step="1" value="1">
+  <label class="chk"><input type="checkbox" id="again"> start again when it finishes</label>
   <label>clip length <span id="durV">5 s</span></label>
-  <input id="dur" type="range" min="1" max="30" step="0.5" value="5">
+  <input id="dur" type="range" min="0" max="1" step="1" value="0">
   <label>screen coverage <span id="covV">60%</span></label>
   <input id="cov" type="range" min="5" max="150" step="5" value="60">
   <label>tile size <span id="sizeV">30%</span></label>
@@ -133,6 +140,7 @@
   <div id="status">◈ no folder loaded</div>
 </div>
 <div id="pauseBadge">❚❚ PAUSED</div>
+<div id="endBadge"><b>COLLAGE FINISHED</b><span>Space or ▶ RESHUFFLE to play again</span></div>
 <div id="hint">H hide panel · F fullscreen · Space pause</div>
 
 <script>
@@ -149,6 +157,7 @@ let staggers = [];       // pending initial spawns from rebuild()
 const durations = new Map();   // file -> length in seconds
 const bad = new Set();         // files the player can't decode
 let probeGen = 0;
+let probing = false;           // still reading the videos' lengths
 
 function setStatus(t) { $('status').textContent = '◈ ' + t; }
 
@@ -159,10 +168,11 @@ function applyListing(data) {
   $('folderName').textContent = data.root || 'no folder';
   $('folderName').title = data.root || '';
   $('empty').classList.toggle('hidden', files.length > 0);
-  buildGroups();
+  elapsed = 0;
   probeDurations();
+  buildGroups();
   if (files.length) rebuild();
-  else { staggers.forEach(cancel); staggers = []; tiles.forEach(destroyTile); tiles = [];
+  else { ended = false; $('endBadge').classList.remove('on'); staggers.forEach(cancel); staggers = []; tiles.forEach(destroyTile); tiles = [];
          setStatus(data.root ? 'no video files in that folder' : 'no folder loaded'); }
   if (window.pywebview && window.pywebview.api && window.pywebview.api.ready) window.pywebview.api.ready(files.length);
 }
@@ -195,7 +205,7 @@ function arm(o) { o.at = performance.now(); o.id = setTimeout(o.fire, o.left); }
 function cancel(o) { if (o) { clearTimeout(o.id); timers.delete(o); } }
 
 const settings = {
-  get dur()  { return +$('dur').value; },
+  get dur()  { return clipLen; },          // seconds; Infinity = each clip plays right through
   get cov()  { return +$('cov').value / 100; },
   get size() { return +$('size').value / 100; },
   get vari() { return +$('var').value / 100; },
@@ -207,8 +217,77 @@ const settings = {
   get fit()  { return $('fit').value; },
 };
 
+// ---------- lengths ----------
+// Both length sliders step through round values; the last stop is "full length".
+const CLIP_STEPS = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 45, 60, 90, 120, 180, 300, 600, Infinity];
+const WALL_STEPS = [5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600, 900, 1200, 1800, 2700, 3600, 5400, 7200, 10800];
+let clipLen = 5;
+let wallLen = Infinity;       // what was asked for; Infinity = full length
+let wallSteps = [];
+let elapsed = 0, ended = false;
+
+function fmt(s) {
+  if (s < 60) return s + ' s';
+  s = Math.round(s);
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = String(s % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
+}
+// Full length = the longest video that can appear on the wall. Not known
+// (Infinity) until every length has been read.
+function fullLength() {
+  if (probing) return Infinity;
+  let max = 0;
+  for (const g of groups) if (g.weight > 0)
+    for (const f of g.files) if (!bad.has(f)) max = Math.max(max, durations.get(f) || 0);
+  return max || Infinity;
+}
+function wallLimit() { return Math.min(wallLen, fullLength()); }
+function showWallLen() {
+  const full = fullLength();
+  wallSteps = [...WALL_STEPS.filter(s => s < full), Infinity];
+  $('len').max = wallSteps.length - 1;
+  const i = wallSteps.findIndex(s => s >= wallLen);
+  $('len').value = i < 0 ? wallSteps.length - 1 : i;
+  const lim = wallLimit(), isFull = wallLen >= full;
+  $('lenV').textContent = isFull ? 'full length' + (isFinite(lim) ? ` (${fmt(Math.ceil(lim))})` : '') : fmt(lim);
+}
+$('len').oninput = () => {
+  wallLen = wallSteps[+$('len').value];
+  showWallLen();
+  if (ended) rebuild(); else elapsed = 0;     // the new length counts from now
+};
+$('dur').max = CLIP_STEPS.length - 1;
+$('dur').value = CLIP_STEPS.indexOf(clipLen);
+
+let lastTick = performance.now();
+setInterval(() => {
+  const now = performance.now(), dt = (now - lastTick) / 1000;
+  lastTick = now;
+  if (paused || ended || settings.mode !== 'collage' || !tiles.length) return;
+  elapsed += dt;
+  if (elapsed >= wallLimit()) finishCollage();
+}, 200);
+
+function finishCollage() {
+  elapsed = 0;
+  if ($('again').checked) { rebuild(); return; }
+  ended = true;
+  staggers.forEach(cancel); staggers = [];
+  const old = tiles; tiles = [];
+  old.forEach(t => { cancel(t.timer); t.el.classList.remove('on'); });
+  setTimeout(() => old.forEach(destroyTile), 400);      // after the fade
+  $('endBadge').classList.add('on');
+  setStatus('collage finished');
+}
+
 // ---------- UI wiring ----------
-$('dur').oninput  = () => { $('durV').textContent = settings.dur + ' s'; updateShares(); };
+$('dur').oninput  = () => {
+  const was = clipLen;
+  clipLen = CLIP_STEPS[+$('dur').value];
+  $('durV').textContent = isFinite(clipLen) ? fmt(clipLen) : 'full length';
+  updateShares();
+  if (isFinite(was) !== isFinite(clipLen)) scheduleRebuild();
+};
 $('cov').oninput  = () => { $('covV').textContent = $('cov').value + '%'; scheduleRebuild(); };
 $('size').oninput = () => { $('sizeV').textContent = $('size').value + '%'; scheduleRebuild(); };
 $('var').oninput  = () => { $('varV').textContent = $('var').value + '%'; scheduleRebuild(); };
@@ -218,13 +297,14 @@ $('mode').onchange = () => {
   $('colOpts').hidden = !cols;
   $('collageOpts').hidden = cols;
   updateShares();
+  elapsed = 0;
   if (files.length) rebuild();
 };
 $('cols').oninput = () => { $('colsV').textContent = $('cols').value; scheduleRebuild(); };
 $('fit').onchange = () => tiles.forEach(t => t.video.style.objectFit = settings.fit);
 $('audio').onchange = applyAudio;
 $('vol').oninput = () => { $('volV').textContent = $('vol').value + '%'; applyAudio(); };
-$('reshuffle').onclick = rebuild;
+$('reshuffle').onclick = restart;
 $('fs').onclick = toggleFullscreen;
 
 // Capture phase so shortcuts work even while a slider/dropdown/button has focus.
@@ -249,7 +329,13 @@ function toggleFullscreen() {
   if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
   else document.exitFullscreen();
 }
+function restart() {
+  elapsed = 0;
+  if (paused) togglePause();
+  if (files.length) rebuild();
+}
 function togglePause() {
+  if (ended) { restart(); return; }
   paused = !paused;
   $('pauseBadge').classList.toggle('on', paused);
   const now = performance.now();
@@ -302,7 +388,7 @@ function renderFolders() {
 // Collage clips must run at least one full "Clip length". Files whose length
 // isn't known yet are allowed; they're checked when they load.
 function longEnough(f) {
-  if (settings.mode !== 'collage') return true;
+  if (settings.mode !== 'collage' || !isFinite(settings.dur)) return true;
   const d = durations.get(f);
   return d === undefined || d >= settings.dur;
 }
@@ -312,6 +398,7 @@ function groupMass(g, el) {
   return n ? g.weight * ($('perFolder').checked ? 1 : n) : 0;
 }
 function updateShares() {
+  showWallLen();
   if (!groups.length) return;
   const els = groups.map(eligible);
   const total = groups.reduce((s, g, i) => s + groupMass(g, els[i]), 0);
@@ -328,8 +415,8 @@ function updateShares() {
   const known = files.filter(f => durations.has(f)).length;
   const scan = known < files.length ? ` · checking lengths ${known}/${files.length}` : '';
   const skipTxt = !short || settings.mode !== 'collage' ? ''
-    : short === files.length ? ` · every clip is shorter than ${settings.dur} s — playing them anyway`
-    : ` · ${short} shorter than ${settings.dur} s skipped`;
+    : short === files.length ? ` · every clip is shorter than ${fmt(settings.dur)} — playing them anyway`
+    : ` · ${short} shorter than ${fmt(settings.dur)} skipped`;
   $('fstatus').textContent = (skipTxt + scan).replace(/^ · /, '');
 }
 let shareTimer;
@@ -355,6 +442,7 @@ function pickFile() {
 // clips get filtered out before they're ever picked rather than flashing on screen.
 async function probeDurations() {
   const gen = ++probeGen;
+  probing = true;
   const queue = files.filter(f => !durations.has(f));
   const worker = async () => {
     const v = document.createElement('video');
@@ -374,7 +462,7 @@ async function probeDurations() {
     v.removeAttribute('src'); v.load();
   };
   await Promise.all([worker(), worker(), worker()]);
-  if (gen === probeGen) updateShares();
+  if (gen === probeGen) { probing = false; updateShares(); }
 }
 $('perFolder').onchange = updateShares;
 $('fReset').onclick = () => { groups.forEach(g => g.weight = 1); $('perFolder').checked = false; renderFolders(); };
@@ -382,7 +470,7 @@ $('fReset').onclick = () => { groups.forEach(g => g.weight = 1); $('perFolder').
 let rebuildTimer;
 function scheduleRebuild() {
   clearTimeout(rebuildTimer);
-  rebuildTimer = setTimeout(() => files.length && rebuild(), 400);
+  rebuildTimer = setTimeout(() => files.length && !ended && rebuild(), 400);
 }
 
 // ---------- layout ----------
@@ -430,6 +518,8 @@ function randomBox(aspect, vw, vh) {
 }
 
 function rebuild() {
+  ended = false;
+  $('endBadge').classList.remove('on');
   staggers.forEach(cancel);
   staggers = [];
   tiles.forEach(destroyTile);
@@ -445,7 +535,7 @@ function rebuild() {
   const n = tileCount();
   for (let i = 0; i < n; i++) {
     // Stagger the first swap so tiles don't all change in lockstep.
-    staggers.push(pTimer(() => spawnTile(), (i / n) * settings.dur * 1000 * Math.random()));
+    staggers.push(pTimer(() => spawnTile(), (i / n) * Math.min(settings.dur, wallLen, 5) * 1000 * Math.random()));
   }
   setStatus(`${files.length} videos · ${n} tiles on screen`);
 }
@@ -461,8 +551,8 @@ function spawnTile(reuse, fixedBox) {
     t.video.playsInline = true;
     t.video.muted = true;
     t.video.preload = 'metadata';
-    // In full-length mode the next video starts when this one ends.
-    t.video.addEventListener('ended', () => { if (t.fixedBox) spawnTile(t); });
+    // Playing whole videos: the next one starts when this one ends.
+    t.video.addEventListener('ended', () => { if (tiles.includes(t) && (t.fixedBox || !isFinite(settings.dur))) spawnTile(t); });
     stage.appendChild(t.el);
     tiles.push(t);
   }
@@ -508,8 +598,8 @@ function spawnTile(reuse, fixedBox) {
       // Jump to a random moment that leaves room for a full clip.
       const d = isFinite(v.duration) ? v.duration : 0;
       const maxStart = Math.max(0, d - settings.dur);
-      v.currentTime = Math.random() * maxStart;
-      t.timer = pTimer(() => spawnTile(t), settings.dur * 1000);
+      v.currentTime = Math.random() * maxStart;          // whole videos start at 0
+      if (isFinite(settings.dur)) t.timer = pTimer(() => spawnTile(t), settings.dur * 1000);
     }
     newest = t;
     applyAudio();
