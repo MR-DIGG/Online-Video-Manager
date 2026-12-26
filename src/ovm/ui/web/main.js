@@ -16,6 +16,10 @@ Screens.multiplay = (() => {
   };
 })();
 
+// The build's start check fails if a screen is missing or a script broke.
+const problems = ['download', 'folder', 'cleanup', 'multiplay', 'settings'].filter(n => !Screens[n]).map(n => n + ' screen is missing');
+window.addEventListener('error', e => problems.push(e.message));
+
 let current = null;
 function go(name) {
   if (name === current) return;
@@ -36,7 +40,11 @@ window.addEventListener('dragover', e => e.preventDefault()); window.addEventLis
 
 (async () => {
   State.info = await OVM.call('shell.info'); State.workdir = State.info.workdir;
-  for (const s of Object.values(Screens)) { try { await s.init(); } catch (e) { oops(e); } }
+  for (const s of Object.values(Screens)) { try { await s.init(); } catch (e) {
+    // While 2.0 is being put together, a part may not be there yet.
+    if (!(e.code === 'no_such_function' && State.info.version.endsWith('-dev'))) problems.push(e.message);
+    oops(e);
+  } }
   go('download'); document.body.dataset.ready = '1';
-  OVM.call('shell.ready').catch(() => {});
+  OVM.call('shell.ready', { problems }).catch(() => {});
 })().catch(oops);

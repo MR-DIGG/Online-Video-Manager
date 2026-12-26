@@ -177,11 +177,11 @@ def run(folder=None, page="ui/index.html", smoke=False):
         result = {"code": 0}
 
         @app.api("shell.ready")
-        def ready():
+        def ready(problems=()):
             """The page finished loading."""
             if smoke:
-                print("page ready", flush=True)
-                result["code"] = 0
+                print("page ready", *problems, flush=True)
+                result["code"] = 6 if problems else 0
                 threading.Timer(0.5, main.destroy).start()
 
         def closing():

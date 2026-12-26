@@ -29,6 +29,9 @@ jobs:
       - name: Install tools
         run: python -m pip install -r requirements-build.txt
 
+      - name: Install ffmpeg (for the tests that make real videos)
+        run: choco install ffmpeg --no-progress -y
+
       - name: Unit tests
         run: python -m pytest -q tests
 
