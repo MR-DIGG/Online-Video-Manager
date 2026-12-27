@@ -8,26 +8,28 @@
 </head>
 <body>
 <main id="view">
-  <div id="stage"></div>
-  <div id="notice"><b id="noticeHead"></b><span id="noticeText"></span><button id="noticeGo" class="go" hidden></button></div>
-  <div id="seek" hidden>
-    <span id="seekNow">0:00</span><input id="seekBar" type="range" min="0" max="1000" value="0" aria-label="Position in both videos"><span id="seekEnd">0:00</span>
-    <span class="tip">Scroll to zoom, drag to look around</span>
+  <div id="wall">
+    <div id="stage"></div>
+    <div id="line" hidden></div>
+    <div id="notice"><b id="noticeHead"></b><span id="noticeText"></span><button id="noticeGo" class="go" hidden></button></div>
+    <div id="pausedBadge">Paused</div>
   </div>
-  <div id="pausedBadge">Paused</div>
+  <div id="compare" hidden>
+    <div class="row"><span id="seekNow">0:00</span><input id="seekBar" type="range" min="0" max="1000" value="0" aria-label="Position in all copies"><span id="seekEnd">0:00</span>
+      <span class="zoom"></span></div>
+    <div id="facts"></div>
+  </div>
 </main>
 <aside id="panel" aria-label="Multiplay options"></aside>
 <footer id="bar">
   <button id="start" class="go">▶ Start wall</button>
+  <label class="tick" title="Pausing covers the videos with a screensaver"><input id="hidePause" type="checkbox"> Hidden pause</label>
   <button id="shuffle">Shuffle</button>
-  <label class="pick">Quick setup <select id="preset"></select></label>
-  <label class="pick">Auto-director <select id="director"></select></label>
-  <button id="record">Record</button>
-  <button id="screens">Screens</button>
+  <span class="volume"><button id="mute" class="icon"></button><input id="vol" type="range" min="0" max="1" step="0.01" aria-label="Volume"><select id="audio" aria-label="Sound from"></select></span>
   <span id="status" role="status"></span>
+  <button id="setups">Quick setups</button>
   <button id="full" class="hot">Fullscreen</button>
 </footer>
-<div id="menu" hidden></div>
 <div id="chooser" hidden>
   <div class="sheet" role="dialog" aria-labelledby="chooserHead">
     <h2 id="chooserHead">Choose videos</h2>
@@ -37,12 +39,16 @@
       <button id="chooserCancel">Cancel</button><button id="chooserOk" class="go">Play these</button></div>
   </div>
 </div>
+<div id="gallery" hidden><div class="sheet" role="dialog" aria-label="Quick setups"></div></div>
+<div id="saver" hidden><canvas></canvas><b>Paused</b></div>
 <input id="musicFile" type="file" accept="audio/*,video/*" hidden>
 <script src="../ui/ovm.js"></script>
 <script src="layout.js"></script>
 <script src="beat.js"></script>
+<script src="echo.js"></script>
 <script src="wall.js"></script>
-<script src="record.js"></script>
+<script src="saver.js"></script>
+<script src="setups.js"></script>
 <script src="panel.js"></script>
 </body>
 </html>

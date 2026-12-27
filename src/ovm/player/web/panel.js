@@ -2,7 +2,7 @@
 // and talking to the rest of the app. Builds itself from the lists below.
 (() => {
   const $ = id => document.getElementById(id), S = Wall.S, query = new URLSearchParams(location.search);
-  const EMBED = query.has('embed'), WIN = query.get('win'), EXTRA = query.has('hand');   // EXTRA: a wall on another screen
+  const EMBED = query.has('embed'), WIN = query.get('win');
   const make = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
   let source = { folders: [], paths: [] }, ready = false, playing = false;
 
@@ -47,7 +47,7 @@
     if (only) refreshers.push(() => { e.hidden = typeof only === 'function' ? !only() : !only.includes(S.mode); });
     return e;
   }
-  // steps: a list of values, or [from, to, step]
+  // steps: [from, to, step], or a function giving a list of values (uneven steps)
   function slider(k, name, steps, show, act, only) {
     const val = make('span'), list = typeof steps === 'function' ? steps : null, fixed = list ? null : steps;
     const input = make('input', { type: 'range' });
@@ -88,31 +88,39 @@
     refreshers.push(() => { c.checked = read(k); });
     return item(only, make('label', { className: 'tick' }, c, name));
   }
-  const group = (name, open, ...kids) => make('details', { open }, make('summary', { textContent: name }), ...kids);
+  const ICON = {                           // each layout as a tiny picture, 24 x 14
+    collage: [[1, 2, 10, 6], [8, 5, 9, 6], [14, 1, 8, 5], [3, 9, 7, 4]], columns: [[1, 1, 6, 12], [9, 1, 6, 12], [17, 1, 6, 12]],
+    grid: [[1, 1, 6, 5], [9, 1, 6, 5], [17, 1, 6, 5], [1, 8, 6, 5], [9, 8, 6, 5], [17, 8, 6, 5]], spotlight: [[1, 1, 15, 12], [18, 1, 5, 3], [18, 5.5, 5, 3], [18, 10, 5, 3]],
+    mosaic: [[1, 1, 9, 7], [1, 10, 5, 3], [8, 10, 9, 3], [12, 1, 11, 3], [12, 6, 5, 2], [19, 6, 4, 7]], one: [[2, 1, 20, 12]],
+    drift: [[-3, 1, 9, 5], [8, 1, 9, 5], [19, 1, 9, 5], [2, 8, 9, 5], [13, 8, 9, 5]], echo: [[1, 0.5, 22, 13], [5, 2.8, 14, 8.4], [8.500, 4.700, 7, 4.600]],
+    beat: [[1, 8, 3, 5], [6, 3, 3, 10], [11, 6, 3, 7], [16, 1, 3, 12], [21, 7, 2, 6]], compare: [[1, 1, 10.5, 12], [12.500, 1, 10.500, 12]] };
+  const picture = m => `<svg viewBox="0 0 24 14" aria-hidden="true">${ICON[m].map(([x, y, w, h]) => `<rect x="${x}" y="${y}" width="${w}" height="${h}"/>`).join('')}</svg>`;
 
   // ---------- the panel ----------
   const CLIPS = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 45, 60, 90, 120, 180, 300, 600, 0];
   const WALLS = [5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600, 900, 1200, 1800, 2700, 3600, 5400, 7200, 10800];
   const wallSteps = () => {
-    const full = S.mode === 'collage' && !S.director ? Wall.fullLength() : 0;
+    const full = S.mode === 'collage' ? Wall.fullLength() : 0;
     return [...WALLS.filter(s => !full || s < full || s === S.wallLen), 0];
   };
+  const LENGTHS = [1, 2, 3, 5, 7, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 420, 600, 900, 1200, 1800, 2700, 3600, 5400, 7200];
   const MODES = [['collage', 'Collage', 'Overlapping short clips'], ['columns', 'Columns', 'Full videos side by side'],
     ['grid', 'Grid', 'Equal tiles in rows and columns'], ['spotlight', 'Spotlight', 'One large video, small ones beside it'],
     ['mosaic', 'Mosaic', 'Mixed sizes that fill the screen'], ['one', 'One by one', 'A single video at a time'],
-    ['drift', 'Drift', 'Tiles slide slowly across'], ['echo', 'Echo', 'One video, each tile a moment behind'],
-    ['beat', 'Beat', 'Clips change in time with music'], ['compare', 'Compare', 'The same moment of two to four videos']];
-  const SLOTS = ['columns', 'grid', 'mosaic', 'spotlight', 'one', 'beat', 'drift', 'echo'];
+    ['drift', 'Drift', 'Tiles slide slowly across'], ['echo', 'Echo', 'One video with its own past drawn into it'],
+    ['beat', 'Beat', 'Clips change in time with music'], ['compare', 'Compare', 'Copies of a video at the same moment, to pick the better one']];
+  const SLOTS = ['columns', 'grid', 'mosaic', 'spotlight', 'one', 'beat', 'drift'];
   const pct = v => Math.round(v * 100) + '%', px = v => v + ' px', plain = v => String(v), sec = v => v.toFixed(1) + ' s';
 
+  const notCompare = () => S.mode !== 'compare';
   const modeBox = make('div', { className: 'opts' });
   MODES.forEach(([m, text, title], i) => {
-    const b = make('button', { textContent: text, title: `${title} (key ${(i + 1) % 10})` });
-    b.onclick = () => Wall.setMode(m);
+    const b = make('button', { title: `${title} (key ${(i + 1) % 10})`, innerHTML: picture(m) + `<span>${text}</span>` });
+    b.onclick = () => { Wall.setMode(m); $('setups').textContent = 'Quick setups'; };
     refreshers.push(() => { b.classList.toggle('on', S.mode === m); b.setAttribute('aria-pressed', S.mode === m); });
     modeBox.append(b);
   });
-  const about = make('p', { className: 'note', style: 'margin:8px 0 0' });
+  const about = make('p', { className: 'note', style: 'margin:8px 0 14px' });
   refreshers.push(() => { about.textContent = MODES.find(m => m[0] === S.mode)[2] + '.'; });
 
   const musicName = make('div', { className: 'note', textContent: 'No music chosen' });
@@ -135,16 +143,14 @@
     taps.push(now); if (taps.length > 8) taps.shift();
     if (taps.length > 2) { S.bpm = Math.max(40, Math.min(200, Math.round(60000 * (taps.length - 1) / (now - taps[0])))); refresh(); }
   };
-  const musicItem = item(() => S.mode === 'beat' || S.audio === 'music', make('div', { className: 'opts', style: 'margin-bottom:5px' }, musicPick, musicOff), musicName);
-  const musicHome = make('div'), musicHome2 = make('div');
-  refreshers.push(() => (S.mode === 'beat' ? musicHome : musicHome2).append(musicItem));
+  const musicItem = item(() => S.mode === 'beat' || S.audio === 'music', make('div', { className: 'name' }, make('span', { textContent: 'Music' })),
+    make('div', { className: 'opts', style: 'margin-bottom:5px' }, musicPick, musicOff), musicName);
+  const cmpPick = make('button', { textContent: 'Choose copies…', className: 'wide' });
+  const pickCopies = () => choose({ head: 'Choose two to four copies to compare', max: 4, min: 2, ticked: S.picks, ok: 'Compare', done: p => { S.picks = p; if (p.length > 2 && S.view === 'slider') S.view = 'side'; Wall.start(); } });
+  cmpPick.onclick = pickCopies;
 
-  const cmpPick = make('button', { textContent: 'Choose videos to compare…' });
-  cmpPick.onclick = () => choose({ head: 'Choose two to four videos to compare', max: 4, min: 2, ticked: S.picks, ok: 'Compare', done: p => { S.picks = p; Wall.start(); } });
-
-  $('panel').append(
-    make('section', {}, make('h3', { textContent: 'Layout' }), modeBox, about),
-    make('section', {},
+  const TABS = [
+    ['Layout', modeBox, about, musicItem,
       slider('cov', 'Screen coverage', [0.05, 1.5, 0.05], pct, 'rebuild', ['collage']),
       slider('size', 'Tile size', [0.08, 0.8, 0.01], pct, 'rebuild', ['collage']),
       slider('vari', 'Size variation', [0, 1, 0.05], pct, 'rebuild', ['collage']),
@@ -158,11 +164,11 @@
       slider('lanes', 'Rows', [1, 6, 1], plain, 'rebuild', ['drift']),
       slider('driftSpeed', 'Sliding speed', [10, 300, 5], v => v < 40 ? 'very slow' : v < 90 ? 'slow' : v < 170 ? 'medium' : 'fast', 'none', ['drift']),
       choice('driftDir', 'Direction', [['left', 'Left'], ['right', 'Right'], ['alternate', 'Both']], 'rebuild', ['drift'], true),
-      slider('eRows', 'Rows', [1, 5, 1], plain, 'rebuild', ['echo']),
-      slider('eCols', 'Columns', [1, 5, 1], plain, 'rebuild', ['echo']),
-      slider('delay', 'Delay between tiles', [0.1, 3, 0.1], sec, 'rebuild', ['echo']),
-      choice('spread', 'Echo spreads', [['across', 'Across'], ['middle', 'From middle']], 'rebuild', ['echo']),
-      musicHome,
+      choice('echo', 'Echo style', [['tunnel', 'Tunnel', 'Each older moment is a smaller frame inside the last'], ['trails', 'Trails', 'Movement leaves a soft trail'],
+        ['ripple', 'Ripple', 'Time spreads outward in rings'], ['strips', 'Strips', 'Time spreads sideways from the middle']], 'none', ['echo']),
+      slider('echoes', 'Echoes', [2, 16, 1], plain, 'none', ['echo']),
+      slider('delay', 'Time between echoes', [0.03, 0.5, 0.01], v => v.toFixed(2) + ' s', 'none', ['echo']),
+      tick('metronome', 'Metronome', 'none', ['beat']),
       slider('bpm', 'Steady tempo', [40, 200, 1], v => v + ' a minute', 'none', () => S.mode === 'beat' && !Wall.beats.length),
       item(() => S.mode === 'beat' && !Wall.beats.length, tap),
       slider('bTiles', 'Tiles', [1, 14, 1], plain, 'layout', ['beat']),
@@ -170,42 +176,50 @@
       choice('beatAll', 'What changes', [[false, 'One tile'], [true, 'All tiles']], 'none', ['beat']),
       tick('pulse', 'Wall pulses on the beat', 'none', ['beat']),
       item(['compare'], cmpPick),
-      choice('view', 'View', [['side', 'Side by side'], ['wipe', 'Wipe', 'Two videos on top of each other with a line to drag']], () => Wall.start(), () => S.mode === 'compare' && S.picks.length < 3),
-      choice('fit', 'Fit', [['cover', 'Fill the tile'], ['contain', 'Whole picture']], 'look', SLOTS)),
-    make('section', {},
+      choice('view', 'View', [['slider', 'Slider', 'Both in one place, with a line to drag between them'], ['side', 'Side by side'], ['flip', 'Flip', 'One at a time in the same place; click to switch']],
+        () => { if (S.view === 'slider' && S.picks.length > 2) S.view = 'side'; refresh(); Wall.relayout(); }, ['compare'], true)],
+    ['Clips',
       slider('dur', 'Clip length', () => CLIPS, v => v ? time(v) : 'full length', 'clip', () => Wall.usesClipLength(S.mode)),
       choice('sync', 'Change clips', [[false, 'In turn'], [true, 'Together']], 'clip', () => ['collage', 'columns', 'grid', 'mosaic'].includes(S.mode) && !!Wall.durOf()),
+      slider('speed', 'Speed', [0.25, 2, 0.05], v => +v.toFixed(2) + 'x', 'speed'),
+      select('order', 'Order', [['random', 'Random'], ['name', 'By name'], ['newest', 'Newest first']], 'none', notCompare),
+      tick('noRepeat', 'No repeats until everything has played', 'none', () => S.order === 'random' && notCompare()),
+      select('startAt', 'Clips start', [['random', 'Anywhere in the video'], ['beginning', 'At the beginning'], ['intro', 'After the intro'], ['middle', 'In the middle']], 'none', notCompare),
       slider('wallLen', 'Wall length', wallSteps, v => {
         if (v) return time(v);
         const lim = Wall.wallLimit();
-        return S.mode === 'collage' && !S.director ? 'full length' + (isFinite(lim) ? ` (${time(Math.ceil(lim))})` : '') : 'no limit';
+        return S.mode === 'collage' ? 'full length' + (isFinite(lim) ? ` (${time(Math.ceil(lim))})` : '') : 'no limit';
       }, 'length'),
-      tick('again', 'Start again when it finishes', 'none')),
-    group('Sound', true,
-      choice('audio', '', [['none', 'Off'], ['big', 'Largest', 'The spotlight, or the largest tile'], ['newest', 'Newest'], ['picked', 'Picked tile', 'Click the speaker on a tile'], ['all', 'All'], ['music', 'Music']], 'sound', null, true),
-      musicHome2,
-      slider('vol', 'Volume', [0, 1, 0.01], pct, 'sound')),
-    group('Playback', false,
-      slider('speed', 'Speed', [0.25, 2, 0.05], v => +v.toFixed(2) + 'x', 'speed'),
-      select('order', 'Order', [['random', 'Random'], ['name', 'By name'], ['newest', 'Newest first']], 'none'),
-      tick('noRepeat', 'No repeats until everything has played', 'none', () => S.order === 'random'),
-      select('startAt', 'Clips start', [['random', 'Anywhere in the video'], ['beginning', 'At the beginning'], ['intro', 'After the intro'], ['middle', 'In the middle']], 'none', () => S.mode !== 'compare')),
-    group('Look', false,
-      choice('trans', 'Between clips', [['fade', 'Fade'], ['cut', 'Cut'], ['slide', 'Slide'], ['zoom', 'Zoom']], 'none'),
-      slider('transLen', 'Change takes', [0.1, 3, 0.1], sec, 'none', () => S.trans !== 'cut'),
+      tick('again', 'Start again when it finishes', 'none')],
+    ['Look',
+      choice('fit', 'Fit', [['cover', 'Fill the tile'], ['contain', 'Whole picture']], 'look', [...SLOTS, 'echo']),
+      choice('trans', 'Between clips', [['fade', 'Fade'], ['cut', 'Cut'], ['slide', 'Slide'], ['zoom', 'Zoom']], 'none', [...SLOTS, 'collage']),
+      slider('transLen', 'Change takes', [0.1, 3, 0.1], sec, 'none', () => S.trans !== 'cut' && notCompare() && S.mode !== 'echo'),
       slider('gap', 'Gaps', [0, 40, 1], px, 'look', SLOTS),
-      slider('round', 'Rounded corners', [0, 60, 1], px, 'look'),
-      choice('titles', 'Titles', [['off', 'Off'], ['start', 'At start'], ['always', 'Always']], 'look', null, true),
-      select('color', 'Color', [['none', 'Original'], ['bw', 'Black and white'], ['contrast', 'Strong black and white'], ['sepia', 'Sepia'], ['warm', 'Warm'], ['cool', 'Cool'], ['vivid', 'Vivid'], ['faded', 'Faded'], ['dim', 'Dim']], 'look')),
-    group('Play from', true, make('div', { id: 'from' })),
-    make('div', { className: 'note', textContent: 'Keys: Space pause, S shuffle, F fullscreen, H hide controls, M sound off, 1 to 0 layouts.' }));
+      slider('round', 'Rounded corners', [0, 60, 1], px, 'look', [...SLOTS, 'collage']),
+      choice('titles', 'Titles', [['off', 'Off'], ['start', 'At start'], ['always', 'Always']], 'look', notCompare, true),
+      select('color', 'Color', [['none', 'Original'], ['bw', 'Black and white'], ['contrast', 'Strong black and white'], ['silent', 'Old film'], ['sepia', 'Sepia'], ['warm', 'Warm'], ['cool', 'Cool'], ['vivid', 'Vivid'], ['faded', 'Faded'], ['dim', 'Dim']], 'look', notCompare),
+      item(['compare'], make('p', { className: 'note', textContent: 'Compare shows the copies exactly as they are, so there is nothing to set here.' }))],
+    ['Videos', make('div', { id: 'from' })],
+  ];
+  const tabs = make('div', { className: 'tabs' }), pages = TABS.map(([name, ...kids], i) => {
+    const b = make('button', { textContent: name }), page = make('section', { hidden: i > 0 }, ...kids);
+    b.setAttribute('role', 'tab');
+    b.onclick = () => pages.forEach((p, k) => { p.page.hidden = k !== i; p.b.classList.toggle('on', k === i); p.b.setAttribute('aria-selected', k === i); });
+    tabs.append(b);
+    return { b, page };
+  });
+  tabs.setAttribute('role', 'tablist');
+  $('panel').append(tabs, ...pages.map(p => p.page));
+  pages[0].b.click();
 
   // ---------- play from ----------
-  const LEN = [[0, 'Any'], [10, '10 s'], [30, '30 s'], [60, '1 min'], [180, '3 min'], [300, '5 min'], [600, '10 min'], [1200, '20 min'], [3600, '1 hour']];
+  const section = (name, open, ...kids) => make('details', { open }, make('summary', { textContent: name }), ...kids);
   const srcList = make('div'), total = make('p', { className: 'note' }), weights = make('div'), trouble = make('div');
   const addFolder = make('button', { textContent: 'Add folder…' }), pickSome = make('button', { textContent: 'Choose videos…' });
   $('from').append(srcList, make('div', { className: 'opts', style: 'margin-bottom:8px' }, addFolder, pickSome), total,
-    select('minLen', 'At least this long', LEN, 'pool'), select('maxLen', 'At most this long', LEN, 'pool'),
+    slider('minLen', 'At least this long', () => [0, ...LENGTHS], v => v ? time(v) : 'any length', () => { if (S.maxLen && S.maxLen < S.minLen) { S.maxLen = S.minLen; refresh(); } drawTotal(); }),
+    slider('maxLen', 'At most this long', () => [...LENGTHS, 0], v => v ? time(v) : 'any length', () => { if (S.maxLen && S.minLen > S.maxLen) { S.minLen = S.maxLen; refresh(); } drawTotal(); }),
     choice('shape', 'Shape', [['any', 'Any'], ['wide', 'Wide'], ['tall', 'Tall'], ['square', 'Square']], 'pool'), weights, trouble);
   addFolder.onclick = async () => {
     try {
@@ -235,7 +249,7 @@
       row.append(make('div', { className: 'name' }, make('span', { textContent: `${g.name} (${g.files.length})`, title: g.name }), v), r); draw();
       return row;
     });
-    weights.append(group(`How often each folder plays (${list.length})`, false, make('label', { className: 'tick' }, even, 'Same share for every folder'), ...list));
+    weights.append(section(`How often each folder plays (${list.length})`, false, make('label', { className: 'tick' }, even, 'Same share for every folder'), ...list));
   }
   function drawTotal() {
     const all = Wall.files.length, now = Wall.pool().length, unknown = Wall.files.filter(f => f.d === undefined).length;
@@ -257,7 +271,7 @@
         b.onclick = () => convert(f, b);
         return make('div', { className: 'item' }, make('div', { textContent: f.name, title: f.path, style: 'overflow-wrap:anywhere;margin-bottom:4px' }), b);
       });
-      trouble.append(group(`Can’t be played (${Wall.bad.size})`, true, make('p', { className: 'note', style: 'margin-top:0', textContent: 'A copy is saved next to the original, which stays as it is.' }), ...rows));
+      trouble.append(section(`Can’t be played (${Wall.bad.size})`, true, make('p', { className: 'note', style: 'margin-top:0', textContent: 'A copy is saved next to the original, which stays as it is.' }), ...rows));
     }
   }
   async function convert(f, b) {
@@ -274,9 +288,10 @@
   Wall.on('problems', () => { drawTrouble(); drawTotal(); });
 
   // ---------- getting the files ----------
-  let lengthsTag = 0, lengthsJob = null;
+  let asked = 0, lengthsTag = 0, lengthsJob = null;
   async function open(from, keep) {
-    const got = await OVM.call('multiplay.open', from);
+    const mine = ++asked, got = await OVM.call('multiplay.open', from);
+    if (mine !== asked) return;             // a newer request came in while this one was read
     source = { folders: got.folders, paths: got.paths };
     const had = Wall.files.length;
     Wall.setFiles(got.files, keep);
@@ -318,35 +333,76 @@
     let head = '', text = '', go = '';
     if (!ready) head = 'Opening the folder…';
     else if (!Wall.files.length) { head = 'No videos here'; text = 'Add a folder that has videos in it.'; go = 'Add folder…'; }
+    else if (S.mode === 'compare' && S.picks.length < 2) { head = 'Compare copies of a video'; text = 'Choose two to four, and see the same moment of each.'; go = 'Choose copies…'; }
     else if (Wall.ended) { head = 'The wall has finished'; go = '▶ Play again'; }
     else if (!Wall.running) { head = 'Multiplay'; text = `${count(Wall.pool().length, 'video')} ready in ${source.folders.length === 1 && !source.paths.length ? source.folders[0].split(/[\\/]/).filter(Boolean).pop() : 'your selection'}`; go = '▶ Start wall'; }
-    else if (nothing) { head = 'Nothing to play'; text = Wall.bad.size >= Wall.files.length ? 'None of these videos can be played here. The list on the right can make playable copies.' : 'No video fits these settings. Check “Play from” on the right.'; }
+    else if (nothing) { head = 'Nothing to play'; text = Wall.bad.size >= Wall.files.length ? 'None of these videos can be played here. The Videos tab can make playable copies.' : 'No video fits these settings. Check the Videos tab.'; }
     $('notice').classList.toggle('off', !head);
     $('noticeHead').textContent = head; $('noticeText').textContent = text; $('noticeGo').textContent = go; $('noticeGo').hidden = !go;
   }
-  $('noticeGo').onclick = () => (Wall.files.length ? begin() : addFolder.click());
+  $('noticeGo').onclick = () => (!Wall.files.length ? addFolder.click() : S.mode === 'compare' && S.picks.length < 2 ? pickCopies() : begin());
   Wall.on('empty', () => { nothing = true; notice(); });
   Wall.on('changed', () => { if (nothing) { nothing = false; notice(); } });
   Wall.on('files', () => { nothing = false; });
   Wall.on('state', () => {
     playing = Wall.running && !Wall.ended;
     if (playing) nothing = nothing && !Wall.tiles.some(t => t.cur);
-    document.body.classList.toggle('paused', playing && Wall.paused);
+    const held = playing && Wall.paused;
+    Saver.show(held && S.hidePause);
+    document.body.classList.toggle('paused', held);
     $('start').textContent = !playing ? '▶ Start wall' : Wall.paused ? '▶ Play' : '❚❚ Pause';
-    $('seek').hidden = S.mode !== 'compare' || !playing;
-    notice(); refresh();
+    notice(); refresh(); drawCompare();
   });
-  Wall.on('settings', refresh);
-  Wall.on('compare', () => { refresh(); $('seek').hidden = S.mode !== 'compare' || !playing; });
+  $('saver').onclick = () => { if (Wall.paused) Wall.togglePause(false); };
+  Wall.on('settings', () => { refresh(); notice(); drawCompare(); });
   Wall.on('status', t => status(t));
+
+  // ---------- compare: position, zoom and the facts about each copy ----------
   let dragging = false;
   Wall.on('position', p => {
     if (!isFinite(p.length)) return;
-    $('seekEnd').textContent = time(Math.floor(p.length)); $('seekNow').textContent = time(Math.floor(p.now)); $('seekBar').dataset.length = p.length;
+    $('seekEnd').textContent = time(Math.floor(p.length)); $('seekNow').textContent = time(Math.max(0, Math.floor(p.now))); $('seekBar').dataset.length = p.length;
     if (!dragging) $('seekBar').value = 1000 * p.now / p.length;
   });
   $('seekBar').oninput = () => { dragging = true; Wall.seek($('seekBar').value / 1000 * ($('seekBar').dataset.length || 0)); };
   $('seekBar').onchange = () => { dragging = false; };
+  const zooms = [1, 2, 4].map(z => { const b = make('button', { textContent: z === 1 ? 'Fit' : z + 'x', title: z === 1 ? 'The whole picture' : 'Zoom in. The mouse wheel works too, and dragging looks around.' }); b.onclick = () => Wall.zoomCompare({ z }); return [z, b]; });
+  document.querySelector('#compare .zoom').append(...zooms.map(z => z[1]));
+  const amount = n => n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : (n / 1048576).toFixed(1) + ' MB';
+  let factsFor = '';
+  function drawCompare() {
+    const on = playing && S.mode === 'compare' && Wall.tiles.length > 1, { z, wipe, front } = Wall.compareAt;
+    $('compare').hidden = !on;
+    $('line').hidden = !on || S.view !== 'slider';
+    if (!on) { factsFor = ''; return; }
+    $('line').style.left = wipe * 100 + '%';
+    zooms.forEach(([v, b]) => b.classList.toggle('on', Math.abs(z - v) < 0.01));
+    const tiles = Wall.tiles, best = fn => { const v = tiles.map(t => t.failed ? 0 : fn(t.file) || 0), top = Math.max(...v); return tiles.map((t, i) => v[i] === top && v.some(x => x < top * 0.98)); };
+    const area = best(f => f.w * f.h), rate = best(f => f.size / f.d), long = best(f => f.d);
+    const key = JSON.stringify([tiles.map(t => [t.id, t.failed, t.file.w, t.nudge]), S.view, front, S.audio, tiles.indexOf(Wall.picked)]);
+    if (key === factsFor) return;
+    factsFor = key;
+    $('facts').replaceChildren(...tiles.map((t, i) => {
+      const f = t.file, fact = (name, text, top) => make('div', { className: top ? 'best' : '' }, make('span', { textContent: name }), make('b', { textContent: text }));
+      const open = make('button', { textContent: 'Open' }), hear = make('button', { textContent: 'Hear', title: 'Hear this copy' });
+      open.onclick = () => openFile(t); hear.onclick = () => Wall.listen(t);
+      hear.classList.toggle('on', S.audio !== 'none' && t.el.classList.contains('loud'));
+      const early = make('button', { textContent: '−', title: 'Show this copy a little earlier' }), late = make('button', { textContent: '+', title: 'Show this copy a little later' });
+      early.onclick = () => Wall.nudge(t, -0.1); late.onclick = () => Wall.nudge(t, 0.1);
+      const card = make('div', { className: 'copy' + (S.view === 'flip' && i === front ? ' on' : '') },
+        make('div', { className: 'head', title: f.path }, make('i', { textContent: t.letter }), make('div', { textContent: f.name })),
+        ...(t.failed ? [make('p', { className: 'note', textContent: 'This copy can’t be played here.' })] : [make('div', { className: 'nums' },
+          fact('Picture', f.w ? `${f.w}×${f.h}` : '…', area[i]), fact('Data', f.d ? (f.size * 8 / f.d / 1e6).toFixed(1) + ' Mbit/s' : '…', rate[i]),
+          fact('Length', f.d ? time(Math.round(f.d * 10) / 10) : '…', long[i]), fact('File', amount(f.size)))]),
+        make('div', { className: 'row' }, ...(t.failed ? [] : [make('span', { textContent: 'Line up' }), early, make('span', { textContent: (t.nudge > 0 ? '+' : '') + t.nudge.toFixed(1) + ' s' }), late, hear]), open));
+      card.onclick = e => { if (S.view === 'flip' && !e.target.closest('button')) Wall.zoomCompare({ front: i }); };
+      return card;
+    }));
+  }
+  Wall.on('compare', drawCompare);
+  async function openFile(t) {
+    try { await OVM.call('shell.open_path', { path: (t.cur ? t.cur.file : t.file).path }); if (!Wall.paused) Wall.togglePause(true); } catch (e) { oops(e); }
+  }
 
   // ---------- buttons on each tile ----------
   const ICONS = {
@@ -362,107 +418,76 @@
         b.onclick = e => { e.stopPropagation(); fn(); b.blur(); };
         bar.append(b);
       };
-      const m = S.mode;
-      if (m !== 'drift' && m !== 'compare') add('pin', 'Pin', 'Keep this video here', () => Wall.pin(t));
-      if (m !== 'compare') { add('skip', 'Skip', 'Next video in this tile', () => Wall.skip(t)); add('hide', 'Hide', 'Don’t play this video again until the app is closed', () => { Wall.hide(t); status('Hidden for now. “Play from” can bring it back.'); }); }
-      if (m !== 'one') add('grow', 'Enlarge', 'Fill the wall with this video, or put it back', () => Wall.enlarge(t));
+      const m = S.mode, spot = m === 'collage';
+      if (m === 'compare') return;
+      if (m !== 'drift') add('pin', 'Pin', spot ? 'Keep this place on the wall; the clips go on changing' : 'Keep this video here', () => Wall.pin(t));
+      add('skip', 'Skip', 'Next video in this tile', () => Wall.skip(t)); add('hide', 'Hide', 'Don’t play this video again until the app is closed', () => { Wall.hide(t); status('Hidden for now. The Videos tab can bring it back.'); });
+      if (m !== 'one' && m !== 'echo') add('grow', 'Enlarge', 'Fill the wall with this video, or put it back', () => Wall.enlarge(t));
       add('sound', 'Sound', 'Hear only this tile', () => Wall.listen(t));
-      add('open', 'Open', 'Open in your usual video player', async () => {
-        try { await OVM.call('shell.open_path', { path: t.cur.file.path }); if (!Wall.paused) Wall.togglePause(true); } catch (e) { oops(e); }
-      });
+      add('open', 'Open', 'Open in your usual video player', () => openFile(t));
       new ResizeObserver(() => t.el.classList.toggle('short', t.el.offsetWidth < 470)).observe(t.el);
     }
     bar.querySelectorAll('button').forEach(b => {
-      if (b.dataset.act === 'pin') { b.classList.toggle('on', t.pinned); b.title = t.pinned ? 'Let this tile change again' : 'Keep this video here'; }
+      if (b.dataset.act === 'pin') { b.classList.toggle('on', t.pinned); b.title = t.pinned ? (S.mode === 'collage' ? 'Let this tile go like the rest' : 'Let this tile change again') : S.mode === 'collage' ? 'Keep this place on the wall; the clips go on changing' : 'Keep this video here'; }
       if (b.dataset.act === 'grow') b.classList.toggle('on', t === Wall.zoomed);
     });
   });
   Wall.on('sound', () => Wall.tiles.forEach(t => { const b = t.el.querySelector('[data-act=sound]'); if (b) b.classList.toggle('on', t.el.classList.contains('loud')); }));
+  Wall.on('sound', () => { drawVolume(); if (S.mode === 'compare') drawCompare(); });
 
   // ---------- bottom bar ----------
-  const LOOK = { speed: 1, trans: 'fade', transLen: 0.6, gap: 6, round: 0, titles: 'off', color: 'none', fit: 'cover', startAt: 'random', sync: false };
-  const PRESETS = {
-    calm: ['Calm', { mode: 'drift', lanes: 2, driftSpeed: 30, driftDir: 'left', speed: 0.75, color: 'warm', gap: 12, round: 14, transLen: 1.5 }],
-    busy: ['Busy', { mode: 'collage', dur: 2.5, cov: 1.1, size: 0.24, vari: 0.6, trans: 'cut' }],
-    gallery: ['Gallery', { mode: 'mosaic', mTiles: 7, dur: 12, gap: 12, round: 8, transLen: 1.4 }],
-    cinema: ['Cinema', { mode: 'one', dur: 0, fit: 'contain', titles: 'start', audio: 'big', gap: 0, transLen: 1 }],
-    control: ['Control room', { mode: 'grid', gRows: 3, gCols: 4, dur: 8, gap: 3, trans: 'cut', titles: 'always' }],
-    party: ['Party', { mode: 'beat', bTiles: 7, every: 1, beatAll: false, color: 'vivid', trans: 'zoom', gap: 4, pulse: true }],
-    dream: ['Dream', { mode: 'echo', eRows: 3, eCols: 3, delay: 0.2, spread: 'middle', color: 'faded', gap: 0, speed: 0.75, dur: 20 }],
-  };
-  $('preset').append(make('option', { value: '', textContent: 'Choose…' }), ...Object.entries(PRESETS).map(([k, [t]]) => make('option', { value: k, textContent: t })));
-  $('preset').onchange = () => {
-    const p = PRESETS[$('preset').value];
-    if (!p) return;
-    const { mode, dur, ...rest } = p[1];
-    Object.assign(S, LOOK, rest);
-    if (dur !== undefined) S.dur[mode] = dur;
-    S.mode = mode;
-    begin();
-  };
-  $('director').append(...[[0, 'Off'], [0.5, 'Every 30 s'], [1, 'Every minute'], [2, 'Every 2 min'], [5, 'Every 5 min'], [10, 'Every 10 min'], [20, 'Every 20 min']].map(([v, t]) => make('option', { value: v, textContent: t })));
-  $('director').onchange = () => { S.director = +$('director').value; if (S.director && playing) Wall.direct(); refresh(); };
-  refreshers.push(() => { $('director').value = S.director; });
-
-  function begin() { if (!Wall.files.length) return notice(); Wall.start(); refresh(); tell('start'); }
-  $('start').onclick = () => { if (!playing) begin(); else { Wall.togglePause(); tell(Wall.paused ? 'pause' : 'play'); } };
+  function begin() { if (!Wall.files.length) return notice(); Wall.start(); refresh(); }
+  $('start').onclick = () => { if (!playing) begin(); else Wall.togglePause(); };
   $('shuffle').onclick = () => { if (Wall.files.length) Wall.reshuffle(); };
+  $('hidePause').onchange = () => { S.hidePause = $('hidePause').checked; };
+  refreshers.push(() => { $('hidePause').checked = S.hidePause; });
 
-  $('record').onclick = async () => {
-    const b = $('record');
-    if (Rec.now) {
-      b.disabled = true; b.textContent = 'Saving…';
-      try {
-        const done = await Rec.stop();
-        if (done) { status('Saved ' + done.path, true); menuAt(b, [['Show the recording in its folder', () => OVM.call('shell.reveal', { path: done.path }).catch(oops)]]); }
-        else status('Nothing was recorded');
-      } catch (e) { oops(e); }
-      b.disabled = false; b.classList.remove('rec'); b.textContent = 'Record';
-      return;
-    }
-    if (!playing) begin();
-    b.disabled = true;
-    try {
-      const rec = await Rec.start(WIN);
-      if (rec) { b.classList.add('rec'); rec.onfail = e => { oops(e); b.click(); }; }
-    } catch (e) { oops(e); }
-    b.disabled = false;
-  };
-  setInterval(() => { if (Rec.now && !$('record').disabled) $('record').textContent = `Stop recording ${time(Math.floor((performance.now() - Rec.now.began) / 1000))}`; }, 500);
-
-  // ---------- small menu ----------
-  function menuAt(btn, rows, note) {
-    const m = $('menu'), r = btn.getBoundingClientRect();
-    m.replaceChildren(...(note ? [make('div', { className: 'note', textContent: note })] : []), ...rows.map(([t, fn]) => { const b = make('button', { textContent: t }); b.onclick = () => { m.hidden = true; fn(); }; return b; }));
-    m.hidden = false;
-    m.style.left = Math.min(r.left, innerWidth - m.offsetWidth - 8) + 'px'; m.style.top = r.top - m.offsetHeight - 6 + 'px';
+  // Volume and where the sound comes from. Turning the volume up turns sound on.
+  const SOUND = [['none', 'No sound'], ['big', 'Largest video'], ['newest', 'Newest video'], ['picked', 'Picked video'], ['all', 'All videos'], ['music', 'Music']];
+  const SPEAKER = 'M2 6v4h2.500L8 13V3L4.500 6z', WAVES = 'M10.500 5.500a3.500 3.500 0 010 5M12.500 3.500a6.300 6.300 0 010 9', CROSS = 'M11 6l4 4M15 6l-4 4';
+  let lastSound = 'big';
+  SOUND.forEach(([v, t]) => $('audio').append(make('option', { value: v, textContent: t })));
+  function setSound(v) {
+    if (S.audio !== 'none') lastSound = S.audio;
+    S.audio = v;
+    if (v !== 'none' && !S.vol) S.vol = 0.8;
+    Wall.sound(); refresh();
+    if (v === 'picked' && !Wall.picked) status('Click the speaker on a video to hear it');
   }
-  document.addEventListener('pointerdown', e => { if (!e.target.closest('#menu')) $('menu').hidden = true; });
-
-  // ---------- more screens ----------
-  const air = new BroadcastChannel('multiplay-' + OVM.base);      // the app's own windows only
-  const tell = what => air.postMessage(what);
-  air.onmessage = m => {
-    if (m.data === 'close') { if (EXTRA) closeWindow(); }
-    else if (!playing) return;
-    else if (m.data === 'pause') Wall.togglePause(true);
-    else if (m.data === 'play') Wall.togglePause(false);
+  const mute = () => setSound(S.audio === 'none' ? lastSound : 'none');
+  $('audio').onchange = () => setSound($('audio').value);
+  $('mute').onclick = mute;
+  $('vol').oninput = () => {
+    S.vol = +$('vol').value;
+    if (S.vol && S.audio === 'none' && !(S.mode === 'beat' && musicOn)) setSound(lastSound); else Wall.sound();
   };
-  const closeWindow = () => OVM.call('shell.close_window', { win: WIN }).catch(() => window.close());
-  async function wallOn(i) {
-    try {
-      const key = await OVM.call('multiplay.hand_over', { state: { S, source, only: [...Wall.only] } });
-      const page = `multiplay/index.html?hand=${key}`;
-      if (i === null) { if (!window.open(OVM.url(page))) status('The browser blocked the new window'); } else await OVM.call('shell.open_window', { page, title: 'Multiplay', screen: i, fullscreen: true });
-    } catch (e) { oops(e); }
+  function drawVolume() {
+    const off = (S.audio === 'none' && !(S.mode === 'beat' && musicOn)) || !S.vol;
+    $('vol').value = S.vol; $('audio').value = S.audio; $('vol').classList.toggle('off', off);
+    $('mute').innerHTML = `<svg viewBox="0 0 16 16"><path d="${SPEAKER}${off ? CROSS : WAVES}"/></svg>`;
+    $('mute').title = off ? 'Turn the sound on (M)' : 'Turn the sound off (M)'; $('mute').setAttribute('aria-label', $('mute').title);
   }
-  $('screens').onclick = async () => {
-    let list = null;
-    try { list = await OVM.call('shell.screens'); } catch (e) { if (e.code !== 'no_window') return oops(e); }
-    const rows = list ? list.map((s, i) => [`Open a wall on screen ${i + 1} (${s.width}×${s.height})`, () => wallOn(s.index)]) : [['Open another wall', () => wallOn(null)]];
-    menuAt($('screens'), [...rows, ['Close the extra walls', () => tell('close')]],
-      'Each extra wall starts with these settings and its own mix of videos. Escape closes it.');
-  };
+  refreshers.push(drawVolume);
+
+  // ---------- quick setups ----------
+  const sheet = $('gallery').firstElementChild;
+  sheet.append(make('h2', { textContent: 'Quick setups' }), ...SETUPS.map(([group, list]) => make('div', { className: 'set' }, make('h3', { textContent: group }),
+    make('div', { className: 'cards' }, ...list.map(([name, what, s]) => {
+      const b = make('button', { innerHTML: picture(s.mode) }, make('b', { textContent: name }), make('span', { textContent: what }));
+      b.onclick = () => { $('gallery').hidden = true; useSetup(name, s); };
+      return b;
+    })))));
+  function useSetup(name, { mode, dur, ...rest }) {
+    // Your videos, volume and pause choice stay; everything about the wall is the setup's.
+    const { picks, vol, hidePause, minLen, maxLen, shape, evenFolders, wallLen, again } = S;
+    Object.assign(S, Wall.defaults(), { picks, vol, hidePause, minLen, maxLen, shape, evenFolders, wallLen, again }, rest, { mode });
+    if (dur !== undefined) S.dur[mode] = dur;
+    if (musicOn && mode !== 'beat' && rest.audio === undefined) S.audio = 'music';
+    $('setups').textContent = 'Setup: ' + name;
+    begin();
+  }
+  $('setups').onclick = () => { $('gallery').hidden = false; sheet.querySelector('button').focus(); };
+  document.querySelectorAll('#gallery, #chooser').forEach(o => o.addEventListener('pointerdown', e => { if (e.target === o) o.hidden = true; }));
 
   // ---------- fullscreen ----------
   let full = false;
@@ -516,12 +541,17 @@
   document.addEventListener('keydown', e => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const el = e.target, tag = el.tagName, k = e.key.toLowerCase();
-    if (k === 'escape') {
-      if (!$('chooser').hidden) $('chooser').hidden = true; else if (!$('menu').hidden) $('menu').hidden = true;
-      else if (Wall.zoomed) Wall.enlarge(null); else if (EXTRA) closeWindow(); else setFull(false);
+    if (Saver.on) {                          // covered: only Space and Enter do anything
+      e.preventDefault(); e.stopPropagation();
+      if ((k === ' ' || k === 'enter') && !e.repeat) Wall.togglePause(false);
       return;
     }
-    if (!$('chooser').hidden || (tag === 'INPUT' && !['range', 'checkbox'].includes(el.type))) return;
+    if (k === 'escape') {
+      if (!$('chooser').hidden) $('chooser').hidden = true; else if (!$('gallery').hidden) $('gallery').hidden = true;
+      else if (Wall.zoomed) Wall.enlarge(null); else setFull(false);
+      return;
+    }
+    if (!$('chooser').hidden || !$('gallery').hidden || (tag === 'INPUT' && !['range', 'checkbox'].includes(el.type))) return;
     if (k === ' ') {
       e.preventDefault(); e.stopPropagation();
       if (el !== document.body && el.blur) el.blur();
@@ -532,7 +562,8 @@
     if (k === 'f') setFull(!full);
     else if (k === 'h') { document.body.classList.toggle('bare'); wake(); }
     else if (k === 's') $('shuffle').click();
-    else if (k === 'm') { S.audio = 'none'; Wall.sound(); refresh(); }
+    else if (k === 'm') mute();
+    else if (k === 'x' && S.mode === 'compare' && S.view === 'flip') Wall.flip();
     else if (/^[0-9]$/.test(k)) Wall.setMode(MODES[(+k + 9) % 10][0]);
     else if ((k === 'arrowleft' || k === 'arrowright') && S.mode === 'one' && tag !== 'INPUT') Wall.step(k === 'arrowleft' ? -1 : 1);
   }, true);
@@ -547,9 +578,10 @@
     if (m.type === 'fullscreen' && !m.on && full) { full = false; document.body.classList.remove('bare'); }
     if (m.type === 'play') {
       try {
+        Wall.reset(); $('setups').textContent = 'Quick setups'; lastSound = 'big'; pages[0].b.click();   // a new wall: nothing carries over
         if (m.mode && MODES.some(x => x[0] === m.mode)) S.mode = m.mode;
         S.picks = S.mode === 'compare' ? (m.paths || []).slice(0, 4) : [];
-        Wall.setOnly([]);
+        if (S.picks.length > 2) S.view = 'side';
         await open({ folders: m.folders || [], paths: m.paths || [] });
         begin();
       } catch (err) { oops(err); }
@@ -562,12 +594,8 @@
   (async () => {
     notice(); refresh();
     try {
-      if (EXTRA) {
-        const got = await OVM.call('multiplay.take', { key: query.get('hand') });
-        if (got) { Object.assign(S, got.S); Wall.setOnly(got.only); document.body.classList.add('bare'); full = true; await open(got.source); begin(); return; }
-      }
       await open({ folders: query.getAll('folder') });
       if (!EMBED && !query.has('wait')) begin();
     } catch (e) { ready = true; notice(); oops(e); problems.push(e.message); }
-  })().finally(() => { if (!EMBED && !EXTRA) OVM.call('shell.ready', { problems }).catch(() => {}); });
+  })().finally(() => { if (!EMBED) OVM.call('shell.ready', { problems }).catch(() => {}); });
 })();

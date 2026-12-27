@@ -11,7 +11,7 @@ A video manager for Windows, in one program.
 - **Clean up**: finds copies. Files of the same size are compared on every byte;
   others by a quick look at the picture, never by length. You choose what goes
   to the Recycle Bin.
-- **Multiplay**: many videos at once, in ten layouts, over one or more screens.
+- **Multiplay**: many videos at once, in ten layouts, with quick setups.
 
 It saves its settings and nothing else: no history, lists or logs.
 

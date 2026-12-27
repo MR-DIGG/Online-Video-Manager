@@ -91,15 +91,16 @@
       : after.has(k) ? { ...b, [p]: to, [s]: b[p] + b[s] - to } : b);
   }
 
-  // Echo: how many steps behind each tile runs.
-  function echoOrder(rows, cols, spread) {
-    const n = rows * cols, idx = [...Array(n).keys()];
-    if (spread !== 'middle') return idx;
-    const d = i => Math.hypot(Math.floor(i / cols) - (rows - 1) / 2, i % cols - (cols - 1) / 2);
-    const rings = [...new Set(idx.map(i => d(i).toFixed(3)))].sort((a, b) => a - b);
-    return idx.map(i => rings.indexOf(d(i).toFixed(3)));
+  // Rows and columns that show n pictures of this shape as large as possible.
+  function bestGrid(n, wall, shape) {
+    let best = null;
+    for (let cols = 1; cols <= n; cols++) {
+      const rows = Math.ceil(n / cols), w = Math.min(1 / cols, shape / wall / rows);
+      if (!best || w > best.w + 1e-9) best = { rows, cols, w };
+    }
+    return { rows: best.rows, cols: best.cols };
   }
 
-  const api = { random, grid, mosaic, spotlight, moveEdge, echoOrder };
+  const api = { random, grid, mosaic, spotlight, moveEdge, bestGrid };
   if (typeof module !== 'undefined') module.exports = api; else root.Layout = api;
 })(globalThis);
