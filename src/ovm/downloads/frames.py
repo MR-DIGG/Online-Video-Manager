@@ -211,6 +211,25 @@ def _as_mp4(data):
     return total
 
 
+def dull(sizes):
+    """Hardly anything moves, as in a song with a still picture. Other songs
+    can have the very same frames."""
+    middle = sorted(sizes)[len(sizes) // 2]
+    return middle < 200 or middle * 200 < max(sizes)
+
+
+def alike(path, track, sizes):
+    """Does a file hold all these frames of a track, and no others?"""
+    have = (frame_sizes(path, track) or [None])[0]
+    if have is None or abs(len(have) - len(sizes)) > EDGE:
+        return False
+    for shift in range(-EDGE, EDGE + 1):
+        a, b = max(0, -shift), min(len(sizes), len(have) - shift)
+        if b - a >= max(CONFIRM, len(sizes) - EDGE) and have[a + shift:b + shift] == sizes[a:b]:
+            return True
+    return False
+
+
 def keys(sizes, starts=()):
     """Places to look a stretch of frames up by."""
     if not starts:          # sound: every frame is alike, so let the sizes pick

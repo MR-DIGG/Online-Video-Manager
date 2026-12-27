@@ -10,7 +10,6 @@ from urllib.parse import urlparse
 
 from ..core import Cancelled, UserError
 from ..core.jobs import error_dict
-from ..folder.change import recycle
 from . import compare, have, tools
 from .failures import FINAL, NEEDS_SIGN_IN, WAIT, Failure
 from .options import VIDEO, Options, safe_name
@@ -31,6 +30,10 @@ EMPTY_ENTRY = {"id": None, "site": None, "title": None, "duration": None, "uploa
                "thumb": None, "live": False, "state": "new", "path": None}
 
 
+def same_as(item):
+    return f"Same video as “{item.entry.get('title') or item.entry['url']}”"
+
+
 def host_of(item):
     return urlparse(item.entry["url"]).hostname
 
@@ -42,6 +45,8 @@ class Hold:
         self.until, self.tries, self.pace = 0, 0, 0
         self.row = 0            # connection failures since something last worked
         self.worked = 0         # when that was
+        self.good = None        # a video whose check worked
+        self.blamed = False     # a refusal was put down to one video since then
 
 
 class Sample:
@@ -81,6 +86,7 @@ class Item:
         self.failed_at = 0          # when the connection last failed on this one
         self.asked = 0              # times comparing got no answer about it
         self.checked = False        # compared with the folder and the queue
+        self.allowed = False        # the person wants it without that
         self.twin = None            # the item that is the same video
         self.depth = 0              # lists within lists that led here
 
@@ -243,16 +249,24 @@ class Queue:
                         values = dict(vars(i.options), **options)
                         i.options = Options.make(values)
                     i.state, i.error, i.text, i.percent = WAITING, None, "", None
-                    i.checked, i.asked = False, 0
+                    i.checked, i.asked, i.failed_at = i.allowed, 0, 0
         self.start()
 
     def allow(self, ids=None):
         """Download videos that couldn't be compared anyway."""
         with self._lock:
-            for i in self._items if ids is None else self._find(ids):
-                if i.state == UNSURE:
-                    i.state, i.text = WAITING, ""
-                    i.checked = True
+            for i in list(self._items) if ids is None else self._find(ids):
+                if i.state != UNSURE:
+                    continue
+                i.state, i.text, i.checked, i.allowed = WAITING, "", True, True
+                first = next((x for x in self._items if x.id == i.twin), None)
+                if first and first.state == UNSURE:     # that one stays, so this one goes first
+                    for t in self._items:
+                        if t.twin == first.id:
+                            t.twin = i.id
+                    first.twin, i.twin = i.id, None
+                elif first:
+                    i.text = same_as(first)
             self._wake.notify_all()
         self._tell_queue()
 
@@ -397,8 +411,8 @@ class Queue:
                 others, now = [], time.time()
                 if code == "network":
                     hold.row += 1
-                    if item.failed_at and hold.worked > item.failed_at:
-                        return False        # others worked, so it is this video
+                if self._to_blame(item, hold, code):
+                    return False
                 if item.state == RUNNING:
                     item.failed_at = now
                 if code == "network" and hold.row == 1 and not hold.tries:
@@ -423,11 +437,22 @@ class Queue:
         self._halt(others, WAITING)
         return True
 
-    def _worked(self, host):
+    @staticmethod
+    def _to_blame(item, hold, code):
+        """Is it this video, rather than the site? It is if others worked since
+        it failed before. A site that is tired of the app refuses several in a
+        row, so only one refusal at a time is put down to a video."""
+        if not item.failed_at or hold.worked <= item.failed_at or code != "network" and hold.blamed:
+            return False
+        hold.blamed = code != "network"
+        return True
+
+    def _worked(self, host, good=None):
         with self._lock:
-            hold = self._holds.get(host)
+            hold = self._holds.setdefault(host, Hold()) if good else self._holds.get(host)
             if hold:
-                hold.row, hold.worked = 0, time.time()
+                hold.good = good or hold.good
+                hold.row, hold.worked, hold.blamed = 0, time.time(), False
                 if hold.tries:
                     hold.tries, hold.until = 0, 0
 
@@ -468,9 +493,12 @@ class Queue:
         if item.state == DONE:
             for t in twins:
                 t.twin, t.state, t.path, t.percent = None, DONE, item.path, 100.0
+                t.text = same_as(item)
         elif twins:                 # the next one takes its place
             first = twins[0]
-            first.twin, first.text = None, ""
+            first.twin = None
+            if first.state == WAITING:
+                first.text = ""
             for t in twins[1:]:
                 t.twin = first.id
             c = self._comparers.get(self._place(first.options))
@@ -488,9 +516,12 @@ class Queue:
 
     def _stopped(self, item):
         if item.intent != "finish":
-            return (item.intent if item.intent in (WAITING, PAUSED) else PAUSED), None
+            if item.intent in (WAITING, PAUSED):
+                return item.intent, None
+            return PAUSED if self._running else WAITING, None
         try:
             item.path = self._keep_recording(item)
+            self._mark(item.path)
             item.text = "Recording saved"
             return DONE, None
         except UserError as exc:
@@ -556,6 +587,7 @@ class Queue:
         self._room(item, folder)
         if e.get("live"):
             self._change(item, text="Recording")
+        before = {os.path.normcase(n) for n in os.listdir(folder)}
         while True:
             try:
                 paths, method = self.sites.download(
@@ -572,10 +604,13 @@ class Queue:
                     self._change(item, text="Already here", path=str(exc))
                     return None
                 again += 1
-        paths, text = self._landed(item, paths)
+        # the second downloader also names the files of a page that were here
+        old = [p for p in paths if os.path.normcase(os.path.basename(p)) in before]
+        paths = [p for p in paths if p not in old]
         if not paths:
-            self._change(item, path=text, method=method, text="Already here")
+            self._change(item, path=old[-1], method=method, text="Already here")
             return None
+        text = self._landed(item, paths)
         path = paths[-1]
         self._change(item, path=path, method=method, text=text,
                      size=os.path.getsize(path) if os.path.isfile(path) else item.size)
@@ -585,24 +620,31 @@ class Queue:
         self.app.emit("folder.changed", folder)
 
     def _landed(self, item, paths):
-        """Compare finished files with the whole folder, byte for byte. An
-        exact copy goes to the Recycle Bin. Returns (new files, text), or
-        ([], the file that was here) if there was nothing new."""
-        o = item.options
+        """Compare finished files with the whole folder, byte for byte. They all
+        stay; Clean up is told which ones are exact copies, and of what.
+        Returns what to say."""
+        o, text = item.options, "Done"
         c = self._comparers.get(self._place(o))
-        if not c or o.is_part or item.entry["state"] not in ("new", "check"):
-            return paths, "Done"
-        kept, same, text = [], None, "Done"
+        if o.is_part or item.entry["state"] not in ("new", "check"):
+            c = None                    # chosen although the video is here
         for path in paths:
-            other = c.copy_of(path)
-            if other and not recycle([path])["failed"]:
-                same = other
-                continue
-            kept.append(path)
+            other = None
+            if c:
+                with c.landing:
+                    other = c.copy_of(path)
+                    c.landed(path, item.key()[0])
             if other:
-                text = f"Same as “{os.path.basename(other)}”, but it couldn't be put in the Recycle Bin"
-            c.landed(path, item.key()[0])
-        return (kept, text) if kept else ([], same)
+                text = f"Exact copy of “{os.path.basename(other)}”. You can check it in Clean up."
+            self._mark(path, other)
+        return text
+
+    def _mark(self, path, same_as=None):
+        """Tell Clean up about a finished file. It is only kept in memory, and
+        the download is complete without it."""
+        try:
+            self.app.call("folder.landed", {"path": path, "same_as": same_as})
+        except UserError:
+            pass
 
     def _open(self, item):
         """Find out what a link is. A list puts its videos in the queue; for a
@@ -685,9 +727,11 @@ class Queue:
                         if not todo:
                             self._clear = self._running = self._running and self._sensible()
                         break
+                    # one that failed is asked about by itself, after the others
                     first = next((i for i in todo if self._pause(i) <= 0), todo[0])
                     place, host = self._place(first.options), host_of(first)
                     group = [i for i in todo if self._place(i.options) == place and host_of(i) == host
+                             and i.asked == first.asked
                              and i.options.sign_in == first.options.sign_in
                              and i.options.format_args() == first.options.format_args()]
                     sample = self._samples.setdefault((*place, host), Sample())
@@ -757,57 +801,79 @@ class Queue:
             item = by_id.pop(iid, None)
             if item is None:
                 return
-            self._worked(host_of(item))
             if info.get("_type") == "playlist":
                 lists.append(item)
             else:
-                self._check_one(item, [info], entry_from(info), c, sample, done)
+                try:
+                    self._check_one(item, [info], entry_from(info), c, sample, done)
+                except Failure as exc:      # reading it failed, so it is asked about again
+                    by_id[iid], exc.keys = item, [iid]
+                    exc.reading = True
+                    raise
+            self._worked(host_of(item), item)
 
-        ask = []
-        for i in list(by_id.values()):
-            if i.entry.get("referer"):      # caught on a page: this is the video itself
-                media = i.entry["url"]
-                each(i.id, {"formats": [{
-                    "format_id": "caught", "url": media, "http_headers": {"Referer": i.entry["referer"]},
-                    "protocol": "m3u8_native" if ".m3u8" in media else "https"}]})
-            else:
-                ask.append((i.id, i.entry))
         why = {}
-        # where only the second downloader works, each page is looked at by itself
-        if ask and self.sites.works(ask[0][1]["url"]) != SECOND:
-            try:
+        try:
+            ask = []
+            for i in list(by_id.values()):
+                if i.entry.get("referer"):      # caught on a page: this is the video itself
+                    media = i.entry["url"]
+                    each(i.id, {"formats": [{
+                        "format_id": "caught", "url": media, "http_headers": {"Referer": i.entry["referer"]},
+                        "protocol": "m3u8_native" if ".m3u8" in media else "https"}]})
+                else:
+                    ask.append((i.id, i.entry))
+            # where only the second downloader works, each page is looked at by itself
+            if ask and self.sites.works(ask[0][1]["url"]) != SECOND:
                 why = self.sites.details(ask, control, each, o.sign_in, o.format_args())
-            except Cancelled:
-                raise
-            except Exception as exc:
-                if self._no_answer(list(by_id.values()), len(by_id) < len(ask), exc, sample, done):
-                    return
-                why = dict.fromkeys(by_id, exc)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            if self._no_answer(list(by_id.values()), exc, c, sample, control, done):
+                return      # lists that were found are asked about again as well
+            why = dict.fromkeys(by_id, exc)
         for item in lists:
             self._look_alone(item, None, c, sample, control, done)
         for iid, item in list(by_id.items()):
             self._look_alone(item, why.get(iid), c, sample, control, done)
 
-    def _no_answer(self, items, others, exc, sample, done):
-        """The connection failed or the site refused. True if these are asked
-        about again later."""
+    def _no_answer(self, items, exc, c, sample, control, done):
+        """The connection failed or the site refused. True if that was dealt
+        with: the videos are asked about again later, or given up."""
         code = getattr(exc, "code", None)
         if code not in WAIT or not items:
             return False
+        about = [i for i in items if i.id in exc.keys] or items
+        fine = self._still_works(about[0], c, control)
         with self._lock:
-            for i in items:
+            for i in about:
                 i.asked += 1
                 i.failed_at = time.time()
-            tired = [i for i in items if i.asked > 2] if code == "network" else []
-        for i in tired:             # the site works for others, or it's down for good
-            self._fail(i, exc, done)
-        if len(tired) < len(items) and not (others and code == "network"):
-            self._rest(items[0], exc)
+            # it is the video, or it's down for good
+            given_up = [i for i in about if i.asked >= 2 and fine or code == "network" and i.asked >= 3]
+        for i in given_up:
+            if exc.reading:
+                self._verdict(i, compare.UNKNOWN, exc, c, sample, done)
+            else:
+                self._fail(i, exc, done)
+        if len(given_up) < len(about) and not fine:
+            self._rest(about[0], exc)
             self._tell_queue()
         return True
 
+    def _still_works(self, item, c, control):
+        """Is it only this video? Ask for one that worked before."""
+        hold = self._holds.get(host_of(item))
+        good = hold and hold.good
+        if not good or good is item:
+            return False
+        o = good.options
+        info = self.sites.again(good.entry, control, o.sign_in, o.format_args())
+        return bool(info) and c.readable(info)
+
     def _look_alone(self, item, why, c, sample, control, done):
         """A link that the quick way had no answer for, or that is a list."""
+        control.check()
         if why and why.code in (FINAL | NEEDS_SIGN_IN) - set(WAIT):
             return self._fail(item, why, done)
         if sample.hopeless >= HOPELESS:
@@ -841,7 +907,10 @@ class Queue:
             try:
                 return work(item)
             except Failure as exc:
-                if exc.code in FINAL | NEEDS_SIGN_IN | {"incomplete", "unsupported", *WAIT}:
+                if exc.code in WAIT:        # it goes back to the ones to check
+                    result["wait"], item.intent = exc, item.intent or WAITING
+                    raise Cancelled() from exc
+                if exc.code in FINAL | NEEDS_SIGN_IN | {"incomplete", "unsupported"}:
                     raise
                 result["why"] = exc
                 return WAITING
@@ -855,10 +924,19 @@ class Queue:
                 sample.seen, sample.unsure = sample.seen + 1, sample.unsure + 1
                 sample.hopeless += 1
                 sample.reasons[item.text] += 1
+        elif "wait" in result:
+            self._no_answer([item], result["wait"], c, sample, control, done)
         elif result.get("infos"):
             sample.hopeless = 0
-            self._check_one(item, result["infos"], result.get("entry"), c, sample, done)
-        elif "why" in result or not item.failed_at:
+            try:
+                self._check_one(item, result["infos"], result.get("entry"), c, sample, done)
+                self._worked(host_of(item), item)
+            except Failure as exc:
+                exc.keys = [item.id]
+                exc.reading = True
+                if not self._no_answer([item], exc, c, sample, control, done):
+                    self._verdict(item, compare.UNKNOWN, exc, c, sample, done)
+        else:
             sample.hopeless += 1
             self._verdict(item, compare.UNKNOWN, result.get("why") or why, c, sample, done)
         return None
@@ -909,7 +987,9 @@ class Queue:
                     state, detail = compare.HAVE, other.path
                 else:
                     item.twin = other.id
-                    item.text = f"Same video as “{other.entry.get('title') or other.entry['url']}”"
+                    item.text = same_as(other)
+                    if other.state == UNSURE:
+                        state = compare.UNKNOWN
             if state == compare.HAVE:
                 item.state, item.text, item.path = DONE, "Already here", detail
                 item.percent = 100.0
@@ -920,6 +1000,10 @@ class Queue:
                     "The site doesn't let the app read enough of this video."
                 item.state, item.text = UNSURE, f"Couldn't be compared. {reason}"
                 sample.reasons[reason] += 1
+                for t in self._items:       # what is the same can't be told either
+                    if t.twin == item.id and t.state == WAITING:
+                        t.state, t.text = UNSURE, item.text
+                        self._tell(t)
             item.checked = True
             done["done"] += 1
             done[state] += 1

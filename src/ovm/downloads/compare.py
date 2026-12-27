@@ -17,6 +17,7 @@ A file saved in another quality, or converted later, can't be recognized."""
 import collections
 import filecmp
 import hashlib
+import http.client
 import os
 import re
 import threading
@@ -25,7 +26,7 @@ import urllib.request
 from urllib.parse import urljoin
 
 from . import frames, have
-from .failures import explain
+from .failures import Failure, explain
 from .options import VIDEO
 
 NEW, HAVE, SAME, UNKNOWN = "new", "have", "same", "unknown"
@@ -62,9 +63,13 @@ def fetch(fmt, start=0, size=PIECE, url=None):
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
             raise explain("HTTP Error 429: Too Many Requests") from exc
+        if exc.code >= 500:
+            raise explain(f"HTTP Error {exc.code}") from exc
         raise Refused(str(exc)) from exc
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
         raise Refused(str(exc)) from exc
+    except (OSError, http.client.HTTPException) as exc:     # that may well work later
+        raise Failure("The connection failed.", "network", str(exc)) from exc
 
 
 def is_file(fmt):
@@ -86,6 +91,7 @@ class Remote:
         self.fmt, self.track = fmt, track
         self._read = hashlib.sha256()       # everything that was looked at
         self._seen, self._more = [], None
+        self.sound = None                   # frames of the sound, if the header has both
         self._piece = {}                    # place -> bytes
         self.total = fmt.get("filesize") if is_file(fmt) else None
 
@@ -111,6 +117,10 @@ class Remote:
         for got in self._more:
             self._seen.append(got)
             yield got
+
+    def stretch(self):
+        """The frames that were read first."""
+        return self._seen[0][0]
 
     def mark(self):
         """The same for two videos only if what was read of them is the same."""
@@ -177,6 +187,7 @@ class Remote:
             return None
         both = [frames.from_moov(moov, t) for t in ("vide", "soun")]
         got = both[self.track == "soun"]
+        self.sound = both[1] and both[1][0]
         if got:
             for t in both:
                 self._read.update(b"|" + (t[0].tobytes() if t else b""))
@@ -218,6 +229,7 @@ class Comparer:
         self._index = None
         self._lock = threading.Lock()
         self._reading = threading.Lock()
+        self.landing = threading.Lock()         # one finished download at a time
         self.update(files)
 
     def update(self, files):
@@ -328,6 +340,8 @@ class Comparer:
         sound = None
         if self.kind == VIDEO and wanted and wanted.get("acodec") == "none":
             sound = next((f for other, f in sounds if not other), None)
+            if ids == {None} and sounds:
+                sound = sounds[-1][1]       # the best comes last
         return out, wanted, sound
 
     def check(self, key, info, queue=False):
@@ -343,8 +357,8 @@ class Comparer:
             r = reads[id(fmt)] = Remote(fmt, self.track)
             try:
                 found = self._same_file(r)
-                path = self._claim(key, found, fmt, sound, True) or \
-                    self._claim(key, self._same_frames(r), fmt, sound, False)
+                path = self._claim(key, found, r, sound, True) or \
+                    self._claim(key, self._same_frames(r), r, sound, False)
                 sure |= fmt is wanted
             except Refused:
                 # a finished file of another size can't be an untouched copy
@@ -362,28 +376,41 @@ class Comparer:
             self.unknown += verdict == UNKNOWN
         return verdict, path or other
 
-    def missed(self, count):
-        """The site told nothing about these, so they weren't compared."""
-        with self._lock:
-            self.checked += count
-            self.unknown += count
+    def readable(self, info):
+        """Can this video be read right now?"""
+        wanted = self._formats(info)[1]
+        try:
+            return bool(wanted and fetch(wanted, size=1024)[0])
+        except (Refused, Failure):
+            return False
 
-    def _claim(self, key, found, fmt, sound, by_bytes):
-        """The file this video is, out of those that look the same."""
+    def _claim(self, key, found, r, sound, by_bytes):
+        """The file this video is, out of those that look the same. The sound
+        has to be the same too where it is known anyway, where the picture says
+        little, and where another video has that picture already. Otherwise it
+        isn't compared: the file may have been saved with another kind of sound."""
+        if not found:
+            return None
+        listen = not by_bytes and (r.sound or frames.dull(r.stretch()))
         for path in sorted(found, key=lambda p: self.claimed.get(p, key) != key):
             with self._lock:
                 first = self.claimed.setdefault(path, key) == key
             # another video has the same picture. It may be a repost, or
             # another song with the same still picture
-            if first or by_bytes or self._same_sound(path, sound or fmt):
+            if by_bytes or first and not listen or self._same_sound(path, r, sound or r.fmt):
                 with self._lock:
                     self.known[key] = path
-                    self.fits[fmt.get("format_id")] += 1
+                    self.fits[r.fmt.get("format_id")] += 1
                     self.by_bytes += by_bytes
                 return path
+            with self._lock:
+                if first:
+                    self.claimed.pop(path, None)
         return None
 
-    def _same_sound(self, path, fmt):
+    def _same_sound(self, path, r, fmt):
+        if r.sound:
+            return frames.alike(path, "soun", r.sound)
         if fmt.get("vcodec") != "none" and (
                 fmt.get("acodec") == "none" or not frames.frame_sizes(path, "soun")):
             return True             # there is no sound to tell them apart by

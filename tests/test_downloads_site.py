@@ -604,18 +604,28 @@ def test_nothing_is_downloaded_before_everything_was_checked(app, site, media, m
     assert log == ["check"] * 4 + ["get"] * 3
 
 
-def test_an_exact_copy_goes_to_the_bin_when_it_lands(app, site, media, monkeypatch):
-    """The check can miss one, so finished files are compared as a whole."""
+def test_an_exact_copy_stays_and_is_marked(app, site, media, monkeypatch):
+    """The check can miss one, so finished files are compared as a whole. The
+    person decides in Clean up what becomes of a copy."""
+    marked = []
+    monkeypatch.setitem(app._api, "folder.landed", lambda path, same_as: marked.append((path, same_as)))
     app.call("downloads.add", {"entries": [site.url + "/watch/aaa1"]})
-    finish(app)
-    os.rename(app.work / names(app)[0], app.work / "mine.mp4")
+    first = finish(app)[0]
+    assert marked == [(first["path"], None)] and first["text"] == "Done"
+    os.rename(first["path"], app.work / "mine.mp4")
     app.call("downloads.clear_done")
     app.downloads._comparers.clear()
     monkeypatch.setattr(queue.compare.Comparer, "check", lambda *a: ("new", None))
-    binned = []
-    monkeypatch.setattr(queue, "recycle", lambda paths: (
-        [(binned.append(p), os.remove(p)) for p in paths], {"done": paths, "failed": []})[1])
     app.call("downloads.add", {"entries": [site.url + "/watch/aaa1"]})
     item = finish(app)[0]
-    assert item["text"] == "Already here" and item["path"].endswith("mine.mp4"), item
-    assert names(app) == ["mine.mp4"] and len(binned) == 1
+    assert item["state"] == "done" and item["text"].startswith("Exact copy of “mine.mp4”"), item
+    assert len(names(app)) == 2 and marked[1:] == [(item["path"], str(app.work / "mine.mp4"))]
+
+
+def test_two_refused_videos_dont_hold_up_the_rest(app, site):
+    """A video that worked before tells whether it's the site or the video."""
+    (app.work / "other.mp4").write_bytes(b"x")
+    site.errors = {v: "This content isn't available, try again later." for v in ("bbb2", "ccc3")}
+    app.call("downloads.add", {"entries": [f"{site.url}/watch/{v}" for v in VIDEOS]})
+    states = {i["url"][-4:]: i["state"] for i in finish(app)}
+    assert states == {"aaa1": "done", "bbb2": "failed", "ccc3": "failed", "ddd4": "done"}

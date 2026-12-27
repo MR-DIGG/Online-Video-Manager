@@ -151,12 +151,11 @@ def test_a_paused_repost_isnt_shown_as_landed(app, site):  # noqa: F811
     assert item["state"] == "done" and item["text"].startswith(("Already", "Same")), item
 
 
-def test_an_older_file_never_goes_to_the_bin(app, site, media, monkeypatch):  # noqa: F811
+def test_an_older_file_is_never_marked(app, site, media, monkeypatch):  # noqa: F811
     """A post with two videos: one is in the folder under its own name, and a
     second copy of that one lies next to it."""
-    binned = []
-    monkeypatch.setattr(queue, "recycle", lambda paths: (
-        [(binned.append(p), os.remove(p)) for p in paths], {"done": paths, "failed": []})[1])
+    marked = []
+    monkeypatch.setitem(app._api, "folder.landed", lambda path, same_as: marked.append(path))
     old, copy = app.work / "Post [77] (1).mp4", app.work / "mine.mp4"
     shutil.copy(media / "aaa1-360.mp4", old)
     shutil.copy(old, copy)
@@ -168,7 +167,7 @@ def test_an_older_file_never_goes_to_the_bin(app, site, media, monkeypatch):  # 
     app.downloads.sites.download = download
     app.call("downloads.add", watch(site, "ddd4"))
     finish(app)
-    assert binned == [] and old.exists() and copy.exists()
+    assert marked == [str(new)] and old.exists() and copy.exists()
 
 
 @pytest.mark.parametrize("apart", [False, True])
