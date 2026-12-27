@@ -33,6 +33,7 @@ HOPELESS = 5            # videos in a row that no method can read before the oth
 SILENT = 3              # videos without an answer in one go that could mean the site has had enough
 BATCH = 40              # videos asked about per run of the downloader
 SPARE = 500_000_000     # bytes to leave free on the disk
+ANSWERS = FINAL - set(WAIT)     # a site that says one of these about a video still works
 COUNTS = ("done", "have", "same", "new", "unknown", "failed")
 EMPTY_ENTRY = {"id": None, "site": None, "title": None, "duration": None, "uploader": None,
                "thumb": None, "live": False, "state": "new", "path": None}
@@ -54,6 +55,7 @@ class Hold:
         self.row = 0            # connection failures since something last worked
         self.worked = 0         # when that was
         self.good = None        # a video whose check worked
+        self.readable = False   # and that could be read, not only its page
         self.blamed = False     # a refusal was put down to one video since then
 
 
@@ -95,6 +97,7 @@ class Item:
         self.asked = 0              # times comparing got no answer about it
         self.checked = False        # compared with the folder and the queue
         self.allowed = False        # the person wants it without that
+        self.alone = False          # checked, but there was nothing else in the queue
         self.go = False             # the person wants it downloaded
         self.looking = False        # "running" only to be checked
         self.refused = 0            # times the site didn't let it be downloaded
@@ -211,9 +214,9 @@ class Queue:
         out, fresh = [], []
         for e in entries:
             item = Item(f"d{next(self._ids)}", e, o, group, title)
-            # one video that belongs to nothing here has nothing more to be checked
-            item.checked = bool(e.get("compared")) or len(entries) == 1 and not parent \
-                and bool(e.get("site")) and e["state"] == "new"
+            # one video by itself has nothing more to be checked
+            item.alone = item.checked = len(entries) == 1 and not parent and (
+                bool(e.get("compared")) or bool(e.get("site")) and e["state"] == "new")
             if parent:
                 item.depth = parent.depth + 1
                 item.go = item.checked = item.allowed = parent.go
@@ -226,6 +229,11 @@ class Queue:
         self._items[at:at] = fresh
         if parent and self._scope is not None:
             self._scope.update(i.id for i in fresh)
+        if fresh:                   # those that aren't alone any more
+            for i in self._items:
+                if i.alone and len(self._items) > 1:
+                    i.alone = False
+                    i.checked = i.checked and (i.go or i.state != WAITING)
         self._wake.notify_all()
         return list(dict.fromkeys(out))
 
@@ -241,7 +249,7 @@ class Queue:
                 if not i.looking:
                     i.state, i.twin, i.checked, i.allowed, i.asked, i.failed_at = WAITING, None, False, False, 0, 0
                     i.text = ""
-            if not self._checking:
+            if not self._going_on():
                 self._follow, self._scope = False, None if ids is None else set(ids)
             elif ids is None or self._scope is None:
                 self._scope = None
@@ -254,10 +262,16 @@ class Queue:
             self._start_check()
         self._tell_queue()
 
+    def _going_on(self):
+        """Is a check going on, or about to, that wasn't stopped?"""
+        return bool(self._checking) and (self._again or not self._checking.cancelled)
+
     def stop_check(self):
         """What was found so far stays."""
         with self._lock:
-            self._again = False
+            self._again = self._follow = False
+            if not self._downloading():
+                self._notice = None
             if self._checking:
                 self._checking.stop()
             looking = [i for i in self._items if i.looking]
@@ -294,7 +308,7 @@ class Queue:
             for i in chosen:
                 self._choose(i, by_id.get(i.twin), ids_)
             if ids is None and not unchecked:
-                self._follow = bool(self._checking)
+                self._follow = self._going_on()
             self._try_now()
             self._hire()
         self._halt(looking, WAITING)
@@ -304,6 +318,7 @@ class Queue:
         """`first` is the item that is the same video, if there is one."""
         if i.go and i.state == WAITING or i.state == RUNNING and not i.looking or i.counts:
             return
+        unsure = i.state == UNSURE
         if first and (first.id in chosen or first.go and len(chosen) > 1):
             i.state, i.text = WAITING, same_as(first)       # the other one is it
             return
@@ -313,6 +328,9 @@ class Queue:
                 if t.twin == first.id:
                     t.twin = i.id
             first.twin = i.id
+            c = self._comparers.get(self._place(i.options))
+            if c:
+                c.replace(i.key()[0], first.key()[0])
             if first.state == WAITING:
                 first.text = same_as(i)
         if i.state == DONE:         # wanted again, so it becomes a second copy
@@ -320,7 +338,7 @@ class Queue:
             i.path = i.percent = i.size = None
         if not i.looking:
             i.state = WAITING
-        i.allowed = i.allowed or not i.checked
+        i.allowed = i.allowed or not i.checked or unsure
         i.go, i.checked, i.twin, i.error, i.text, i.refused = True, True, None, None, "", 0
 
     def stop_download(self):
@@ -328,6 +346,8 @@ class Queue:
         next time."""
         with self._lock:
             running = self._drop()
+            if not self._going_on():
+                self._notice = None
         self._halt(running, WAITING)
         self._tell_queue()
 
@@ -505,7 +525,7 @@ class Queue:
         now, soonest = time.time(), None
         # one that failed goes last, so that it can't hold up the others
         for i in sorted(self._items, key=lambda i: i.failed_at):
-            if i.state != WAITING or i.twin or not i.go:
+            if i.state != WAITING or i.twin or not i.go or i.looking:
                 continue
             hold = self._holds.get(host_of(i))
             if hold is None or hold.until <= now:
@@ -575,7 +595,8 @@ class Queue:
         with self._lock:
             hold = self._holds.setdefault(host, Hold()) if good else self._holds.get(host)
             if hold:
-                hold.good = good or hold.good
+                if good and (good.state != UNSURE or not hold.readable):
+                    hold.good, hold.readable = good, good.state != UNSURE
                 hold.row, hold.worked, hold.blamed = 0, time.time(), False
                 if hold.tries:
                     hold.tries, hold.until, self._notice = 0, 0, None
@@ -882,7 +903,7 @@ class Queue:
             self._checking = None
             self._start_check()         # asked for again while this one was stopping
             if not self._checking:
-                self._scope = None
+                self._scope, self._again = None, False
             self._wake.notify_all()
         self._tell_queue()
 
@@ -955,8 +976,8 @@ class Queue:
             if self._no_answer(list(by_id.values()), exc, c, sample, control, done):
                 return      # lists that were found are asked about again as well
             why = dict.fromkeys(by_id, exc)
-        silent = list(by_id.values())
-        if (len(silent) >= SILENT or len(silent) == len(batch)) \
+        silent = [i for iid, i in by_id.items() if getattr(why.get(iid), "code", None) not in ANSWERS]
+        if (len(silent) >= SILENT or silent and len(silent) == len(batch)) \
                 and self._had_enough(silent, why.get(silent[0].id), c, control, done):
             return
         for item, reason in [(i, None) for i in lists] + [(i, why.get(iid)) for iid, i in by_id.items()]:
@@ -1014,8 +1035,11 @@ class Queue:
         if not good or good is item:
             return False
         o = good.options
-        info = self.sites.again(good.entry, control, o.sign_in, o.format_args())
-        return bool(info) and c.readable(info)
+        info, why = self.sites.again(good.entry, control, o.sign_in, o.format_args())
+        if why and why.code in ANSWERS:     # that one is gone, but the site does answer
+            hold.good, hold.readable = None, False
+            return True
+        return bool(info) and (not hold.readable or c.readable(info))
 
     def _look_alone(self, item, why, c, sample, control, done):
         """A link that the quick way had no answer for, or that is a list."""
