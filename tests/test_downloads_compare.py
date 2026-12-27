@@ -14,7 +14,8 @@ if not shutil.which("ffmpeg"):
     pytest.skip("needs ffmpeg", allow_module_level=True)
 
 from ovm.downloads import frames  # noqa: E402
-from ovm.downloads.compare import HAVE, NEW, SAME, UNKNOWN, Comparer, Remote  # noqa: E402
+from ovm.downloads.compare import HAVE, NEW, SAME, Comparer, Remote  # noqa: E402
+from ovm.downloads.failures import Failure  # noqa: E402
 from ovm.downloads.options import AUDIO, VIDEO  # noqa: E402
 from ovm.folder.files import scan_folder  # noqa: E402
 
@@ -148,7 +149,8 @@ def test_a_site_without_ranges_or_with_nothing(web, tmp_path):
     finally:
         handler.ranges = True
     dead = [form("http://127.0.0.1:9/", "x.mp4")]
-    assert Comparer(files, VIDEO).check(0, {"formats": dead}) == (UNKNOWN, None)
+    with pytest.raises(Failure):        # it may work later
+        Comparer(files, VIDEO).check(0, {"formats": dead})
 
 
 def test_sound(web, tmp_path):

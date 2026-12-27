@@ -411,6 +411,11 @@ class Sites:
                     errors = ask(method, urls, got)
                     why = explain(errors) if errors else None
                     if why and why.code in WAIT:
+                        # they are asked about in this order
+                        left = [(key, e) for key, e in chunk if key not in answered]
+                        lines = [x for x in errors.splitlines() if "ERROR:" in x]
+                        why.keys = [key for key, e in left if _about(e, lines)] or \
+                            [key for key, e in left[:1]]
                         problems.append(why)
                         return
                     if answered:
@@ -419,7 +424,7 @@ class Sites:
                 left = [(key, e) for key, e in chunk if key not in answered]
                 lines = [x for x in errors.splitlines() if "ERROR:" in x]
                 for key, e in left:
-                    own = [x for x in lines if e["url"] in x or f" {_page_id(e)}: " in x]
+                    own = _about(e, lines)
                     if own or why and len(left) == 1:
                         reasons[key] = explain("\n".join(own) or errors)
             except Exception as exc:
@@ -449,6 +454,20 @@ class Sites:
         if problems:
             raise problems[0]
         return reasons
+
+    def again(self, entry, control, sign_in=None, fmt=()):
+        """The details of a video that worked before, asked for anew, or None."""
+        with self._lock:
+            self._infos.pop(address(entry), None)
+        got = []
+        try:
+            if self.works(entry["url"]) == SECOND:
+                found = self.look(entry["url"], control, sign_in, fmt)
+                return (found.get("files") or [found["info"]])[0]
+            self.details([(0, entry)], control, lambda key, info: got.append(info), sign_in, fmt)
+        except Failure:
+            return None
+        return got[0] if got else None
 
     # ------------------------------------------------- details held in memory
     def info(self, url):
@@ -688,8 +707,10 @@ def _whole(info):
     return not str(info.get("_type") or "video").startswith("url")
 
 
-def _page_id(e):
-    return e.get("id") or e["url"].rstrip("/").rsplit("/", 1)[-1].split("?")[0]
+def _about(e, lines):
+    """The error lines that are about this video."""
+    vid = e.get("id") or e["url"].rstrip("/").rsplit("/", 1)[-1].split("?")[0]
+    return [x for x in lines if e["url"] in x or f" {vid}: " in x]
 
 
 def _broke(errors):

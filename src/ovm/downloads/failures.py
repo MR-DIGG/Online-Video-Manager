@@ -61,6 +61,8 @@ class Failure(UserError):
     def __init__(self, message, code="unknown", detail="", action="retry"):
         super().__init__(message, code, detail)
         self.action = action
+        self.reading = False    # the page worked, the video itself didn't
+        self.keys = ()          # the videos it was about, where several were asked for
 
     def to_dict(self):
         return dict(super().to_dict(), action=self.action)
