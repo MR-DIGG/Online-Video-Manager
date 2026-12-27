@@ -633,18 +633,21 @@ class Queue:
                 with c.landing:
                     other = c.copy_of(path)
                     c.landed(path, item.key()[0])
+            marked = self._mark(path, other)
             if other:
-                text = f"Exact copy of “{os.path.basename(other)}”. You can check it in Clean up."
-            self._mark(path, other)
+                text = f"Exact copy of “{os.path.basename(other)}”." + (
+                    " You can check it in Clean up." if marked else "")
         return text
 
     def _mark(self, path, same_as=None):
         """Tell Clean up about a finished file. It is only kept in memory, and
-        the download is complete without it."""
+        the download is complete without it, whatever goes wrong there. True if
+        that worked."""
         try:
             self.app.call("folder.landed", {"path": path, "same_as": same_as})
-        except UserError:
-            pass
+        except Exception:
+            return False
+        return True
 
     def _open(self, item):
         """Find out what a link is. A list puts its videos in the queue; for a
@@ -1126,10 +1129,9 @@ class Queue:
             count[0] += 1
             if progress:
                 progress(count[0], len(todo))
-        if found.get("info") and len(todo) == 1:
-            each(0, found["info"])
-            return
         try:
+            if found.get("info") and len(todo) == 1:
+                return each(0, found["info"])
             self.sites.details(list(enumerate(todo)), control, each, o.sign_in, o.format_args())
         except UserError:
             pass            # the site refuses; the queue asks again later
