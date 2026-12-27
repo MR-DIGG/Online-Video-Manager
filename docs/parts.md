@@ -120,6 +120,8 @@ Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapter
   `{tools, problems: [{id,message,detail}]}`
 - Events: `downloads.item` (Item), `downloads.queue` (same as `queue()`), `downloads.check` (`check` or null)
 - `error.action`: `"sign_in"`, `"update_tools"`, `"open_page"`, `"retry"` or null
+- The queue never recycles or deletes a finished file. An exact copy that slipped through stays, with
+  the text "Exact copy of …". Texts that start with "Already" or "Same" mean nothing was downloaded
 - A playlist link given to `add` becomes a finished Item with `counts` and
   `probably` (Entries to offer); its new videos follow with `group` = its id
 - `catch(url)` → job, result the queued Item: play a page in a window and catch
