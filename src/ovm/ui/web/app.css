@@ -58,6 +58,13 @@ label.c { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; 
 
 .pair { display: flex; gap: 11px; margin-top: 11px; overflow-x: auto; } .copy { flex: 1 1 0; min-width: 210px; max-width: 380px; border: 1px solid var(--border); padding: 8px; cursor: pointer; }
 .copy.keep { border-color: var(--green); } .copy .shot { aspect-ratio: 16/9; background: var(--field) center/cover no-repeat; margin-bottom: 7px; } .copy .best { color: var(--green); }
+.copy .shot { position: relative; overflow: hidden; } .copy .shot .pic { width: 100%; height: 100%; } .shot .pic span { position: absolute; left: 6px; bottom: 6px; background: #160f0ce6; padding: 0 5px; }
+.card.group { content-visibility: auto; contain-intrinsic-size: auto 330px; }
+/* One marked file next to the file it matches; the list goes on below. */
+.stage { position: sticky; top: -18px; z-index: 2; background: var(--bg); padding: 4px 0 11px; } #cleanup .pad > div:focus { outline: none; }
+.stage .copy { max-width: none; cursor: default; } .stage .copy.goes { border-color: var(--red); } .stage .shot { aspect-ratio: auto; height: min(38vh, 420px); background: #000; } .stage .shot video { width: 100%; height: 100%; object-fit: contain; display: block; } .stage .shot .pic img { object-fit: contain; }
+.stage input[type=range] { accent-color: var(--amber); }
+.found.gone { grid-template-columns: 20px 70px minmax(0,1fr) 70px minmax(0,1fr); cursor: default; } .found.gone.sel { background: var(--raised); outline: 1px solid var(--amber); outline-offset: -1px; }
 
 dialog { background: var(--panel); color: var(--cream); border: 1px solid var(--amber); padding: 18px 20px; width: min(680px, 92vw); max-height: 88vh; font: inherit; } dialog::backdrop { background: #0a0605b8; }
 dialog .foot { margin: 16px -20px -18px; padding: 11px 20px; justify-content: flex-end; position: sticky; bottom: -18px; }

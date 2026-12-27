@@ -91,13 +91,21 @@ class Finder:
         self._not_same |= {frozenset((a.key, b.key))
                            for a, b in itertools.combinations(files, 2)}
 
-    def scan(self, folders, recursive=True, job=None, deep=False):
-        """{"groups": [...], "broken": [...]} with MediaFile objects in it.
-        Each group has kind, why, files, keep. Without `deep` only exact
-        copies are found and no file is opened unless another has its size."""
+    def scan(self, folders, recursive=True, job=None, deep=False, landed=None, only=None):
+        """{"groups": [...], "broken": [...], "looked": n} with MediaFile
+        objects in it. Each group has kind, why, files, keep. Without `deep`
+        only exact copies are found and no file is opened unless another has
+        its size. landed(file): it is new here, so an equal older one is kept.
+        only(file): look just for copies of these, among all files."""
         say = reporter(job)
         files = self._collect(folders, recursive, job, say, deep)
-        links = Links(self._not_same)
+        # These come first, so a comparison of everyone with everyone can stop
+        # where the others begin.
+        wanted = {f.key for f in files if only is None or only(f)}
+        files.sort(key=lambda f: f.key not in wanted)
+        links = Links(self._not_same, wanted, landed)
+        if not wanted:
+            return {"groups": [], "broken": [], "looked": 0}
         self._byte_stage([f for f in files if f.size], links, say)
         if deep:
             good = [f for f in files if not f.problem]
@@ -105,7 +113,8 @@ class Finder:
             self._picture_stage([f for f in good if f.has_video], links, run, job, say)
             self._song_stage([f for f in good if f.has_audio and not f.has_video],
                              links, run, job, say)
-        return {"groups": links.groups(files), "broken": [f for f in files if f.problem]}
+        return {"groups": links.groups(files), "looked": len(wanted),
+                "broken": [f for f in files if f.problem and f.key in wanted]}
 
     # .................................................................. steps
     def _collect(self, folders, recursive, job, say, headers):
@@ -127,7 +136,7 @@ class Finder:
         sizes = {}
         for f in files:
             sizes.setdefault(f.size, []).append(f)
-        groups = [g for g in sizes.values() if len(g) > 1]
+        groups = [g for g in sizes.values() if len(g) > 1 and any(map(links.wanted, g))]
         total = sum(g[0].size * len(g) for g in groups) or 1
         before = 0
         for g in groups:
@@ -147,26 +156,29 @@ class Finder:
                 self._identical[keys] = split
             by_key = {f.key: f for f in g}
             for same in split:
+                if not any(links.wanted(by_key[k]) for k in same):
+                    continue
                 for k in same[1:]:
                     links.add(by_key[same[0]], by_key[k], "identical")
             before += g[0].size * len(g)
 
     def _picture_stage(self, files, links, run, job, say):
-        # one of each set of identical copies is enough
-        files = list({links.root(f): f for f in files}.values())
+        files = links.one_of_each(files)
         self._look(run, {f: first_times(f.duration) for f in files}, job, say, 15, 45)
 
         # everyone against everyone, one small number each: 5,000 videos make
         # 12.5 million comparisons, which take a few seconds
         say(60, "Comparing the pictures")
-        close = self._neighbours(files, (FIRST, 4.0), job)
+        close = self._neighbours(files, (FIRST, 4.0), job, links)
         self._look(run, dict.fromkeys(close, (SECOND,)), job, say, 60, 20)
         say(80, "Comparing the pictures")
-        close = self._neighbours(close, (FIRST, 4.0, SECOND), job)
+        close = self._neighbours(close, (FIRST, 4.0, SECOND), job, links)
         self._look(run, dict.fromkeys(close, MORE), job, say, 80, 12)
         summaries = [(f, Summary(self._frames[f.key])) for f in close]
         pairs = []
         for i, (a, sa) in enumerate(summaries):
+            if not links.wanted(a):
+                break
             if job and i % 50 == 0:
                 job.check()
             for b, sb in summaries[i + 1:]:
@@ -179,7 +191,7 @@ class Finder:
         for a, b, picture in pairs:
             self._judge(a, b, picture, links)
 
-    def _neighbours(self, files, times, job):
+    def _neighbours(self, files, times, job, links):
         """Files that look like at least one other at all of these times they
         share, and those that were too dark or plain there to tell."""
         frames = [{t: have[t] for t in times if t in have}
@@ -189,6 +201,8 @@ class Finder:
             some = [(have[t].bits, i) for i, have in enumerate(frames) if have.get(t)]
             bits = [b for b, _ in some]
             for k, (x, i) in enumerate(some):
+                if not links.wanted(files[i]):
+                    break
                 if job and k % 100 == 0:
                     job.check()
                 mine = frames[i]
@@ -263,8 +277,8 @@ class Finder:
             links.add(a, b, "maybe", "Too dark or plain to be sure.")
 
     def _song_stage(self, files, links, run, job, say):
-        files = list({links.root(f): f for f in files}.values())
-        if len(files) < 2:
+        files = links.one_of_each(files)
+        if len(files) < 2 or not links.wanted(files[0]):
             return
 
         def read(f):
@@ -275,6 +289,8 @@ class Finder:
                lambda d, t: say(97 + 3 * d / t, f"Listening to {d:,} of {t:,} sound files"))
         songs = [(f, self._songs[f.key]) for f in files]
         for i, (a, x) in enumerate(songs):
+            if not links.wanted(a):
+                break
             if job and i % 50 == 0:
                 job.check()
             for b, y in songs[i + 1:]:
@@ -309,13 +325,26 @@ def _about(seconds):
 class Links:
     """Collects matching pairs and turns them into groups."""
 
-    def __init__(self, not_same):
+    def __init__(self, not_same, wanted, landed=None):
         self._not_same = not_same
+        self._wanted = wanted   # keys of the files whose copies are looked for
+        self._landed = landed or (lambda f: False)
         self._parent = {}
         self._pairs = []        # (a, b, kind, why)
 
     def root(self, f):
         return self._root(f.key)
+
+    def wanted(self, f):
+        return f.key in self._wanted
+
+    def one_of_each(self, files):
+        """One of each set of identical copies is enough. Takes the first, so
+        the wanted ones stay in front."""
+        out = {}
+        for f in files:
+            out.setdefault(self.root(f), f)
+        return list(out.values())
 
     def separated(self, a, b):
         return frozenset((a.key, b.key)) in self._not_same
@@ -347,27 +376,28 @@ class Links:
                 kinds = {k for k, _ in hows}
                 kind = "identical" if kinds == {"identical"} else "same_video"
                 why = " ".join(sorted(w for k, w in hows if k == kind))
-                out.append(_group(kind, why, group))
+                out.append(_group(kind, why, group, self._landed))
         shown = set()
         for a, b, kind, why in self._pairs:
             if kind == "maybe" and not self.joined(a, b):
-                a, b = (best(members[self._root(f.key)]) for f in (a, b))
+                a, b = (best(members[self._root(f.key)], self._landed) for f in (a, b))
                 if frozenset((a.key, b.key)) not in shown:
                     shown.add(frozenset((a.key, b.key)))
-                    out.append(_group("maybe", why, [a, b]))
+                    out.append(_group("maybe", why, [a, b], self._landed))
         rank = {"identical": 0, "same_video": 1, "maybe": 2}
         return sorted(out, key=lambda g: (rank[g["kind"]], g["files"][0].name.lower()))
 
 
-def best(files):
+def best(files, landed):
     """The copy to keep: complete, then most picture, with sound, then most
-    data. Between equals the one that isn't named like a copy, then the oldest."""
+    data. Between equals the one that was here first, that isn't named like a copy,
+    then the oldest."""
     return min(files, key=lambda f: (
         f.problem is not None, -f.width * f.height, not f.has_audio, -f.size,
-        bool(_COPY_RE.search(os.path.splitext(f.name)[0])), f.mtime, f.path))
+        landed(f), bool(_COPY_RE.search(os.path.splitext(f.name)[0])), f.mtime, f.path))
 
 
-def _group(kind, why, files):
-    keep = best(files)
+def _group(kind, why, files, landed):
+    keep = best(files, landed)
     rest = sorted((f for f in files if f is not keep), key=lambda f: f.name.lower())
     return {"kind": kind, "why": why, "files": [keep, *rest], "keep": keep}
