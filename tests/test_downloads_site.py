@@ -526,3 +526,22 @@ def test_the_list_carries_on_after_the_app_was_shut(app, site, tmp_path):
 def have_sound(path):
     return "audio" in subprocess.run(["ffprobe", "-v", "error", "-show_streams", path],
                                      capture_output=True, text=True).stdout
+
+
+def test_a_site_that_tells_nothing_stops_the_queue(app, site, media, monkeypatch):
+    """Videos without details were never compared, so they can't count as new."""
+    monkeypatch.setattr(queue, "PROBE", 2)
+    ff("-i", media / "aaa1-180.mp4", "-vf", "negate", app.work / "clip.mp4")
+    big_list(site, media, app, monkeypatch, [])
+    site.errors = {v: "HTTP Error 403: Forbidden" for v in VIDEOS}
+    finish(app)
+    q = app.call("downloads.queue")
+    assert "nothing to compare" in q["notice"] and "refused" in q["notice"], q
+    assert all(i["state"] == "waiting" for i in q["items"]) and names(app) == ["clip.mp4"]
+
+
+def test_comparing_goes_on_where_the_second_downloader_worked(app, site, media, monkeypatch):
+    big_list(site, media, app, monkeypatch, ["bbb2"])
+    app.downloads.sites._works["127.0.0.1"] = "second"
+    items = finish(app)
+    assert [i["text"] for i in items].count("Already here") == 1, items

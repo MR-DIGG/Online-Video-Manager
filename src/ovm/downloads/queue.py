@@ -617,9 +617,10 @@ class Queue:
             self._tell(item)
             if done["done"] % 5 == 0:
                 self.app.emit("downloads.check", self._check)
+        why = None
         try:
-            self.sites.details([(i.id, i.entry) for i in batch], control, each,
-                               o.sign_in, o.format_args())
+            why = self.sites.details([(i.id, i.entry) for i in batch], control, each,
+                                     o.sign_in, o.format_args())
         except Cancelled:
             return
         except Exception as exc:
@@ -631,10 +632,14 @@ class Queue:
             if not only_these and self._rest(batch[0], exc):
                 self._tell_queue()
                 return
+            why = exc if isinstance(exc, Failure) else None
         with self._lock:        # the site has nothing on these; downloading will say why
             for item in by_id.values():
                 item.entry = dict(item.entry, state="new", compared=True)
-                done["done"] += 1
+                item.text = "Nothing to compare"
+            done["done"] += len(by_id)
+            done["unknown"] += len(by_id)
+            c.missed(len(by_id), why)
 
     def _judge(self, c, last):
         """After a first sample: is comparing any use on this site?"""
@@ -647,6 +652,7 @@ class Queue:
         if c.unknown * 2 > c.checked:
             c.off = True
             self._notice = ("This site gives nothing to compare your renamed files with. "
+                            + (f"The reason it gave: {c.why.message} " if c.why else "") +
                             "Start again to download everything on the list.")
         else:
             self._notice = (f"None of {c.checked} videos from across the list match a file here. "

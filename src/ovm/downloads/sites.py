@@ -375,40 +375,55 @@ class Sites:
         """Full details for several videos, (key, entry). each(key, info) is
         called from `workers` threads as they come in. Videos the site has
         nothing on are left out; a site that refuses raises its Failure. An
-        entry that is itself a list gives only {"_type": "playlist"}."""
-        problems = []
+        entry that is itself a list gives only {"_type": "playlist"}. Returns
+        a Failure that says why videos were left out, or None."""
+        problems, reasons = [], []
 
         def run(chunk):
             urls = {key: e["url"] for key, e in chunk}
             keys = {url: key for key, url in urls.items()}
             lists = set()
-            method = self._works.get(urlparse(chunk[0][1]["url"]).hostname, PLAIN)
-            if method == SECOND:
-                return
+            answered = set()
 
             def got(info):
                 listing = keys.get(info.get("playlist_webpage_url"))
                 if listing is not None:         # not one video, but a whole list
                     if listing not in lists:
                         lists.add(listing)
+                        answered.add(listing)
                         each(listing, {"_type": "playlist"})
                     return
                 key = keys.get(info.get("original_url"))
                 if key is not None and not info.get("playlist_id") \
                         and not str(info.get("_type") or "").startswith("url"):
+                    answered.add(key)
                     self.remember(urls[key], info, method)
                     each(key, info)
+            url = chunk[0][1]["url"]
             try:
-                _, errors = self._json_lines(
-                    self.base(method, sign_in) + list(fmt)
-                    + ["-j", "--no-playlist", "--flat-playlist", "--ignore-errors", "--ignore-no-formats-error",
-                       "-a", "-"], control, text="".join(u + "\n" for u in urls.values()),
-                    each=got, give_up=REFUSED, keep=False)
-                why = explain(errors) if errors else None
-                if why and why.code in WAIT:
-                    problems.append(why)
+                # the second downloader can't tell enough to compare, even
+                # where it is the one that works for downloading
+                for method in [m for m in self.methods(url, sign_in) if m != SECOND]:
+                    errors = ask(method, urls, got)
+                    why = explain(errors) if errors else None
+                    if why and why.code in WAIT:
+                        problems.append(why)
+                        return
+                    if answered:
+                        self._works.setdefault(urlparse(url).hostname, method)
+                        break
+                if why and len(answered) < len(chunk):
+                    reasons.append(why)
             except Exception as exc:
                 problems.append(exc)
+
+        def ask(method, urls, got):
+            return self._json_lines(
+                self.base(method, sign_in) + list(fmt)
+                + ["-j", "--no-playlist", "--flat-playlist", "--ignore-errors",
+                   "--ignore-no-formats-error", "-a", "-"],
+                control, text="".join(u + "\n" for u in urls.values()),
+                each=got, give_up=REFUSED, keep=False)[1]
         todo = []
         for key, e in items:
             known = self.info(address(e))
@@ -425,6 +440,7 @@ class Sites:
         control.check()
         if problems:
             raise problems[0]
+        return reasons[0] if reasons else None
 
     # ------------------------------------------------- details held in memory
     def info(self, url):

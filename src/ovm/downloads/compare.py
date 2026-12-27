@@ -155,6 +155,7 @@ class Comparer:
         self.claimed = {}                       # path -> video
         self.known = {}                         # video -> path, for this session
         self.settled = False                    # downloads may start
+        self.why = None                         # Failure, where the site told nothing
         self.off = False                        # comparing is no use here
         self._index = None
         self._lock = threading.Lock()
@@ -231,6 +232,13 @@ class Comparer:
             self.matched += bool(path)
             self.unknown += verdict == UNKNOWN
         return (HAVE, path) if path else (verdict, None)
+
+    def missed(self, count, why):
+        """The site told nothing about these, so they weren't compared."""
+        with self._lock:
+            self.checked += count
+            self.unknown += count
+            self.why = why or self.why
 
     def _same_frames(self, fmt):
         left = None
