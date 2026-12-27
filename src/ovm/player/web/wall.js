@@ -756,7 +756,7 @@ const Wall = (() => {
     tiles.forEach(t => { if (t.cur) play(t.cur); });
     if (music.src && usesMusic()) music.play().catch(() => {});
   }
-  function pauseAll() { tiles.forEach(t => { if (t.cur) t.cur.video.pause(); }); music.pause(); }
+  function pauseAll() { stage.querySelectorAll('video').forEach(v => v.pause()); music.pause(); }   // clips fading out too
   function togglePause(to) {
     if (!running || ended) { if (to !== true) start(); return; }
     paused = to === undefined ? !paused : to;
