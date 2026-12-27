@@ -114,6 +114,7 @@ Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapter
   - `download(ids=None, unchecked=False)`: downloads right away. With ids exactly those, whatever their state.
     Without ids what is `new`, or with `unchecked` what is `unchecked` or `unsure`. During a check, what turns
     out to be new follows. `stop_download()` puts what was waiting back to `new` or `unchecked`
+- `try_now()`: ends the break a site asked for, for whatever is going on already
 - Item states: `unchecked`, `new` (checked, not here), `waiting` (about to download), `running`, `paused`,
   `same` (same video as another one in the queue), `unsure` (couldn't be checked), `done`, `failed`
 - `queue()` → `{items, checking, downloading, notice, check}`: `notice` is a sentence or null. `check` stays after

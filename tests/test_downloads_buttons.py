@@ -117,6 +117,41 @@ def test_the_second_downloader_stops_answering(app, site, other, monkeypatch):  
     assert [i["state"] for i in settle(app)] == ["new"] * 4
 
 
+def test_the_check_goes_on_after_a_stopped_try(app, site, other, many):  # noqa: F811
+    """One download tries a site after its break. Stopping it must not keep
+    the check waiting for an answer that never comes."""
+    app.call("downloads.add", watch(site, *many))
+    app.call("downloads.check")
+    until(app, lambda x: sum(i["state"] == "same" for i in x) >= 30)
+    site.errors = dict.fromkeys(many, "HTTP Error 403: Forbidden")
+    end = time.time() + 40
+    while not app.call("downloads.queue")["notice"] and time.time() < end:
+        time.sleep(0.05)
+    site.errors, site.slow = {}, 0.2
+    app.call("downloads.download")
+    until(app, lambda x: any(i["state"] == "running" for i in x))
+    app.call("downloads.stop_download")
+    site.slow, began = 0, time.time()
+    settle(app)
+    assert "unchecked" not in shown(app) and time.time() - began < 40
+
+
+def test_try_again_now(app, site, other, many):  # noqa: F811
+    """The button on a break's message ends it, for what is going on already."""
+    app.call("downloads.add", watch(site, *many))
+    app.call("downloads.check")
+    until(app, lambda x: sum(i["state"] == "same" for i in x) >= 30)
+    site.errors = dict.fromkeys(many, "HTTP Error 403: Forbidden")
+    end = time.time() + 40
+    while not app.call("downloads.queue")["notice"] and time.time() < end:
+        time.sleep(0.05)
+    site.errors, began = {}, time.time()
+    app.call("downloads.try_now")
+    settle(app)
+    assert "unchecked" not in shown(app) and time.time() - began < 40
+    assert "done" not in shown(app) and names(app) == ["other.mp4"]
+
+
 def test_stop_downloading_puts_things_back(app, site):  # noqa: F811
     app.settings.set("parallel", 1)
     app.call("downloads.add", watch(site, "aaa1", "bbb2"))
