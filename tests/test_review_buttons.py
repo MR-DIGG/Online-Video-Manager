@@ -142,3 +142,41 @@ def test_links_pasted_together_can_be_the_same_video(app, site):  # noqa: F811
     app.call("downloads.download")
     settle(app)
     assert len(names(app)) == 1, (shown(app), names(app))
+
+
+def test_a_repost_follows_when_the_first_turns_out_to_be_here(app, site, media):  # noqa: F811
+    """The first one is checked again after its file was put in the folder."""
+    site.reposts = {"bbb2": "aaa1"}
+    app.call("downloads.add", watch(site, "aaa1", "bbb2"))
+    check(app)
+    app.call("downloads.download")
+    settle(app)
+    saved = app.work / names(app)[0]
+    kept = saved.read_bytes()
+    saved.unlink()
+    app.call("downloads.remove", {"ids": [i["id"] for i in app.call("downloads.queue")["items"]]})
+    app.call("downloads.add", watch(site, "aaa1", "bbb2"))
+    check(app)
+    assert sorted(shown(app)) == ["new", "same"]
+    first = next(i for i in app.call("downloads.queue")["items"] if i["state"] == "new")
+    (app.work / "renamed.mp4").write_bytes(kept)
+    app.call("downloads.check", {"ids": [first["id"]]})
+    settle(app)
+    assert shown(app) == ["done", "done"]
+    assert names(app) == ["renamed.mp4"]
+
+
+def test_a_chosen_repost_isnt_new_after_a_stop(app, site):  # noqa: F811
+    """Both were downloading because the person chose the repost as well."""
+    site.reposts = {"bbb2": "aaa1"}
+    app.call("downloads.add", watch(site, "aaa1", "bbb2"))
+    check(app)
+    second = next(i["id"] for i in app.call("downloads.queue")["items"] if i["state"] == "same")
+    site.slow = 0.05
+    app.call("downloads.download")
+    app.call("downloads.download", {"ids": [second]})
+    until(app, lambda x: any(i["state"] == "running" for i in x))
+    app.call("downloads.stop_download")
+    settle(app)
+    site.slow = 0
+    assert shown(app) != ["new", "new"]
