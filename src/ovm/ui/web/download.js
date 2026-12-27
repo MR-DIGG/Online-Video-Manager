@@ -145,7 +145,8 @@ Screens.download = (() => {
   // "check": the names settle nothing, only checking the videos themselves does.
   const wanted = e => e.state === 'new' || e.state === 'check';
   const n = (r, s) => r.entries.filter(e => e.state === s).length;
-  const counts = r => [`${n(r, 'new')} new`, n(r, 'check') && `${n(r, 'check')} not checked`, `${n(r, 'have')} already here`, n(r, 'probably') && `${n(r, 'probably')} probably here`, r.gone && `${r.gone} private or deleted`].filter(Boolean).join(' · ');
+  // Reading a list only tells what isn't in the folder. "New" is said after a check, which also finds reposts.
+  const counts = r => [`${n(r, 'new')} not here yet`, n(r, 'check') && `${n(r, 'check')} not checked`, `${n(r, 'have')} already here`, n(r, 'probably') && `${n(r, 'probably')} probably here`, r.gone && `${r.gone} private or deleted`].filter(Boolean).join(' · ');
 
   // The card for a playlist, a channel or search results. choose: nothing has
   // been queued yet, so the ticks and the buttons decide.
@@ -159,12 +160,12 @@ Screens.download = (() => {
     });
     const test = btn('', act('check', x => `Checking ${x}.`), 'go'), get = btn('', act('download', x => `Downloading ${x}.`));
     const put = btn('', act('', x => `${x} added to the queue.`), 'q'), acts = h('div.row.wrap', {}, test, get, put);
-    const label = { new: ['New', 'green'], check: ['Not checked', 'magenta'], have: ['Already here', 'dim'], probably: ['Probably here', 'amber'] };
+    const label = { new: ['Not here yet', 'green'], check: ['Not checked', 'magenta'], have: ['Already here', 'dim'], probably: ['Probably here', 'amber'] };
     const draw = () => {
       const all = picked.size.toLocaleString(), open = [...picked].some(e => e.state === 'check');
       test.textContent = `Check ${all}`; test.hidden = !open; get.classList.toggle('go', !open); get.disabled = put.disabled = !picked.size;
       get.textContent = !picked.size ? 'Nothing ticked' : open ? `Download ${all} without checking` : `Download ${all}`; put.textContent = `Add ${all} to queue`; put.hidden = !picked.size;
-      tabs.replaceChildren(...[['all', 'All'], ['new', 'New'], ['check', 'Not checked'], ['probably', 'Probably here'], ['have', 'Already here']]
+      tabs.replaceChildren(...[['all', 'All'], ['new', 'Not here yet'], ['check', 'Not checked'], ['probably', 'Probably here'], ['have', 'Already here']]
         .filter(([k]) => k === 'all' || n(r, k)).map(([k, t]) => btn(`${t} ${k === 'all' ? r.entries.length : n(r, k)}`, () => { tab = k; rows(); draw(); }, 'q s' + (k === tab ? ' on' : ''))),
         h('div.grow'), btn('Tick all shown', () => { shown().forEach(e => picked.add(e)); rows(); draw(); }, 'q s'), btn('Untick all', () => { picked.clear(); rows(); draw(); }, 'q s'));
     };
@@ -177,7 +178,7 @@ Screens.download = (() => {
       h('div.grow', {}, h('b.amber.cut', {}, r.title || 'Results'), h('div', {}, isSearch ? plural(r.entries.length, 'result') : counts(r)),
         r.incomplete ? h('div.amber', { role: 'status' }, r.incomplete) : null,
         n(r, 'check') ? h('div.dim', {}, 'Checking looks for each video among your files and in the rest of the queue. It downloads nothing.') : null,
-        !choose && h('div.dim', {}, r.entries.some(wanted) ? r.started ? 'The new ones are downloading.' : 'They are in the queue. Nothing starts until you press a button below.' : 'Nothing new to download.')),
+        !choose && h('div.dim', {}, r.entries.some(wanted) ? r.started ? 'What isn\'t here yet is downloading.' : 'They are in the queue. Nothing starts until you press a button below.' : 'Nothing new to download.')),
       h('button.x', { title: 'Close', onclick: () => found.replaceChildren() }, '✕')));
     if (r.entries.length) { card.append(h('div', { style: 'height:9px' }), acts, h('div', { style: 'height:9px' }), tabs, list); if (choose || n(r, 'probably')) rows(); draw(); }
     if (!choose && !n(r, 'probably')) { tabs.hidden = list.hidden = acts.hidden = true; card.firstChild.insertBefore(btn('See the list', e => { tabs.hidden = list.hidden = acts.hidden = false; rows(); e.target.remove(); }, 'q'), card.firstChild.lastChild); }

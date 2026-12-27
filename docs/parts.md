@@ -104,7 +104,8 @@ Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapter
 
 - `look(url, folder)` → job `{kind: "video"|"playlist"|"channel"|"live", title, url, entries, counts: {new,have,probably,check}, gone, big, incomplete}`.
   `incomplete` is a sentence or null: the site broke the list off partway.
-  `check`: names settle nothing, only checking the video itself does
+  `new`: not in the folder. In the queue several of them are still `unchecked`, because one can be a repost
+  of another. `check`: names settle nothing, only checking the video itself does
 - `search(query, limit=20, folder)` → job, same shape, kind `"search"`
 - `formats(url)` → job `{formats: [{id,label,height,ext,size}], subtitles: [{lang,name}]}`
 - `add(entries, options)` → Items. `entries` are Entry objects or plain links. Starts nothing.

@@ -56,6 +56,7 @@ def demo_downloads(app):
     app.api("downloads.tools")(lambda: [{"id": "ytdlp", "name": "yt-dlp", "version": "2026.12.12", "why": "Downloads videos"},
                                         {"id": "deno", "name": "Deno", "version": None, "why": "Needed for YouTube"}])
     app.api("downloads.update_tools")(lambda: app.jobs.start("t", "Tools", lambda job: time.sleep(0.5)))
+    back = {}       # what an item was before it was to be downloaded
     snap = app.api("downloads.queue")(lambda: {
         "items": [dict(i) for i in items], "checking": state["checking"], "downloading": state["downloading"],
         "notice": state.get("notice"), "check": state.get("check")})
@@ -71,7 +72,7 @@ def demo_downloads(app):
                 e = {"title": e, "url": e} if isinstance(e, str) else e
                 state["n"] += 1
                 new.append({"id": state["n"], "url": e["url"], "title": e["title"], "thumb": None,
-                            "state": "unchecked" if e.get("state") == "check" else "new",
+                            "state": "new" if len(entries) == 1 and e.get("state") != "check" else "unchecked",
                             "percent": None, "speed": None, "eta": None, "size": None, "text": "", "error": None, "path": None})
             items.extend(new)
         send()
@@ -119,7 +120,7 @@ def demo_downloads(app):
             app.emit("downloads.item", dict(i))
         for i in items:
             if i["state"] in ("waiting", "running"):
-                i.update(state="new", percent=None)
+                i.update(state=back.get(i["id"], "new"), percent=None)
         state["downloading"] = False
         send()
 
@@ -137,6 +138,7 @@ def demo_downloads(app):
     @app.api("downloads.download")
     def download(ids=None, unchecked=False):
         for i in pick(ids, ("unchecked", "unsure") if unchecked else ("new",)):
+            back[i["id"]] = i["state"] if i["state"] == "new" else "unchecked"
             i.update(state="waiting", text="")
         if not state["downloading"]:
             state["downloading"] = True
