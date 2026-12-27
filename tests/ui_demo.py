@@ -21,7 +21,7 @@ NAMES = ["Coastal drive at dawn", "Mountain pass, full route", "Harbor timelapse
 
 
 def demo_downloads(app):
-    items, lock, state = [], threading.Lock(), {"running": False, "n": 0}
+    items, lock, state = [], threading.Lock(), {"checking": False, "downloading": False, "n": 0}
 
     def entries(n):
         return [{"id": f"id{i}", "site": "demo", "url": f"https://example.com/v/{i}",
@@ -56,40 +56,56 @@ def demo_downloads(app):
     app.api("downloads.tools")(lambda: [{"id": "ytdlp", "name": "yt-dlp", "version": "2026.12.12", "why": "Downloads videos"},
                                         {"id": "deno", "name": "Deno", "version": None, "why": "Needed for YouTube"}])
     app.api("downloads.update_tools")(lambda: app.jobs.start("t", "Tools", lambda job: time.sleep(0.5)))
-    snap = app.api("downloads.queue")(lambda: {"items": [dict(i) for i in items], "running": state["running"], **state.get("news", {})})
+    snap = app.api("downloads.queue")(lambda: {
+        "items": [dict(i) for i in items], "checking": state["checking"], "downloading": state["downloading"],
+        "notice": state.get("notice"), "check": state.get("check")})
 
     def send():
         app.emit("downloads.queue", snap())
 
     @app.api("downloads.add")
     def add(entries, options):
+        new = []
         with lock:
-            if len(entries) > 200:
-                state["news"] = {"notice": "The site asked for a break. The queue goes on at 21:40.",
-                                 "check": {"done": 1240, "total": 6000, "have": 1050, "same": 12, "new": 170, "unknown": 8,
-                                           "how": "This site has the same files, so size and content are compared."}}
             for e in entries:
                 e = {"title": e, "url": e} if isinstance(e, str) else e
                 state["n"] += 1
-                items.append({"id": state["n"], "url": e["url"], "title": e["title"], "thumb": None, "state": "waiting",
-                              "percent": None, "speed": None, "eta": None, "size": None, "text": "", "error": None, "path": None})
-            if len(entries) > 200:
-                items[1].update(state="unsure", text="The site refused to give any details about this video.")
-                items[2].update(state="unsure", text="The site refused to give any details about this video.")
-                items[3].update(text=f"Same video as {items[0]['title']}")
-                items[4].update(state="done", path="/v/x.mp4", text="Already here")
+                new.append({"id": state["n"], "url": e["url"], "title": e["title"], "thumb": None,
+                            "state": "unchecked" if e.get("state") == "check" else "new",
+                            "percent": None, "speed": None, "eta": None, "size": None, "text": "", "error": None, "path": None})
+            items.extend(new)
         send()
-        return items
+        return new
+
+    def checker(todo):
+        c = state["check"] = {"running": True, "done": 0, "total": len(todo), "have": 0, "same": 0, "new": 0,
+                              "unknown": 0, "failed": 0, "text": None, "note": None,
+                              "how": "This site has the same files, so size and content are checked."}
+        for n, i in enumerate(todo):
+            if not state["checking"]:
+                break
+            kind = "same" if n % 40 == 7 else "unsure" if n % 40 == 9 else "new" if n % 5 == 0 else "have"
+            c["done"] += 1
+            c["unknown" if kind == "unsure" else kind] += 1
+            i.update(state="done", path="/v/x.mp4", text="Already here") if kind == "have" else i.update(
+                state=kind, text={"same": f"Same video as {todo[0]['title']}",
+                                  "unsure": "The site refused to give any details about this video."}.get(kind, ""))
+            app.emit("downloads.item", dict(i))
+            if n % 5 == 0:
+                app.emit("downloads.check", dict(c))
+            time.sleep(0.01)
+        c["running"] = state["checking"] = False
+        send()
 
     def runner():
-        while state["running"]:
+        while state["downloading"]:
             i = next((i for i in items if i["state"] == "waiting"), None)
             if not i:
                 break
             i["state"] = "running"
             fail = i["id"] % 3 == 0
             for p in range(0, 101, 4):
-                if not state["running"] or i["state"] != "running":
+                if not state["downloading"] or i["state"] != "running":
                     break
                 i.update(percent=p, speed=8.1e6, eta=(100 - p) // 4)
                 app.emit("downloads.item", dict(i))
@@ -101,34 +117,48 @@ def demo_downloads(app):
             else:
                 i.update(state="done", percent=100, size=2.1e8, path="/v/x.mp4")
             app.emit("downloads.item", dict(i))
-        state["running"] = False
+        for i in items:
+            if i["state"] in ("waiting", "running"):
+                i.update(state="new", percent=None)
+        state["downloading"] = False
         send()
 
-    @app.api("downloads.start")
-    def start():
-        if not state["running"]:
-            state["running"] = True
-            send()
-            threading.Thread(target=runner, daemon=True).start()
+    def pick(ids, states):
+        return [i for i in items if (i["id"] in ids if ids is not None else i["state"] in states)]
 
-    @app.api("downloads.stop")
-    def stop():
-        state["running"] = False
+    @app.api("downloads.check")
+    def check(ids=None):
+        todo = pick(ids, ("unchecked", "unsure"))
+        if todo and not state["checking"]:
+            state["checking"] = True
+            threading.Thread(target=checker, args=(todo,), daemon=True).start()
+            send()
+
+    @app.api("downloads.download")
+    def download(ids=None, unchecked=False):
+        for i in pick(ids, ("unchecked", "unsure") if unchecked else ("new",)):
+            i.update(state="waiting", text="")
+        if not state["downloading"]:
+            state["downloading"] = True
+            threading.Thread(target=runner, daemon=True).start()
+        send()
+
+    app.api("downloads.stop_check")(lambda: state.update(checking=False))
+    app.api("downloads.stop_download")(lambda: state.update(downloading=False))
+
+    @app.api("downloads.retry")
+    def retry(ids, options=None):
+        for i in pick(ids, ()):
+            i.update(error=None, percent=None)
+        download(ids)
 
     def change(name, fn):
         @app.api("downloads." + name)
-        def call(ids, options=None):
+        def call(ids):
             fn([i for i in items if i["id"] in ids], ids)
             send()
-    @app.api("downloads.allow")
-    def allow(ids=None):
-        for i in items:
-            if i["state"] == "unsure" and (ids is None or i["id"] in ids):
-                i.update(state="waiting", text="")
-        send()
     change("pause", lambda l, _: [i.update(state="paused") for i in l])
-    change("resume", lambda l, _: [i.update(state="waiting") for i in l])
-    change("retry", lambda l, _: [i.update(state="waiting", error=None, percent=None) for i in l])
+    change("resume", lambda l, ids: download(ids))
     change("remove", lambda l, _: [items.remove(i) for i in l])
     change("reorder", lambda l, ids: items.sort(key=lambda i: ids.index(i["id"])))
 
