@@ -9,7 +9,7 @@ import pytest
 
 from test_downloads_compare import form, web  # noqa: F401
 from test_downloads_site import (VIDEOS, app, ff, finish, media, names, site,  # noqa: F401
-                                 until)
+                                 settle, start, until)
 
 from ovm.downloads import queue
 from ovm.downloads import sites as sites_module
@@ -68,10 +68,10 @@ def test_a_media_host_that_wants_a_break_isnt_hammered(app, site, other, monkeyp
         raise queue.compare.urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
     monkeypatch.setattr(queue.compare.urllib.request, "urlopen", refuse)
     app.call("downloads.add", watch(site, "aaa1"))
-    app.call("downloads.start")
+    start(app)
     time.sleep(8)
     q = app.call("downloads.queue")
-    app.call("downloads.stop")
+    app.call("downloads.stop_check")
     assert len(asked) <= 3, (len(asked), q["notice"])
 
 
@@ -96,9 +96,9 @@ def test_stop_during_the_check_pauses_nothing(app, site, other):  # noqa: F811
     reading, check = threading.Event(), Comparer.check
     Comparer.check = lambda *a, **k: (reading.set(), check(*a, **k))[1]
     try:
-        app.call("downloads.start")
+        start(app)
         assert reading.wait(30)
-        app.call("downloads.stop")
+        app.call("downloads.stop_check")
         end = time.time() + 30
         while app.downloads._checking and time.time() < end:
             time.sleep(0.05)
@@ -129,7 +129,7 @@ def test_allowed_stays_allowed_after_a_failed_try(app, site, other, opaque):  # 
     def broken(*a):
         raise queue.Failure("The site refused the download.", "blocked")
     app.downloads.sites.download = broken
-    app.call("downloads.allow")
+    app.call("downloads.download", {"unchecked": True})
     items = finish(app)
     assert items[0]["state"] == "failed"
     app.downloads.sites.download = download
@@ -141,7 +141,7 @@ def test_a_paused_repost_isnt_shown_as_landed(app, site):  # noqa: F811
     site.reposts = {"bbb2": "aaa1"}
     site.slow = 0.03
     app.call("downloads.add", watch(site, "aaa1", "bbb2"))
-    app.call("downloads.start")
+    start(app)
     until(app, lambda x: any(i["text"].startswith("Same") for i in x) and any(i["state"] == "running" for i in x))
     twin = next(i for i in app.call("downloads.queue")["items"] if i["text"].startswith("Same"))
     app.call("downloads.pause", {"ids": [twin["id"]]})

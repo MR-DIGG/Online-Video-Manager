@@ -1,4 +1,9 @@
-"""The download queue. Everything is held in memory and forgotten on quit."""
+"""The queue. Everything is held in memory and forgotten on quit.
+
+Checking and downloading are two things, each with its own start and stop.
+Checking compares videos with the folder and with each other and downloads
+nothing. Downloading takes the videos the person asked for and checks nothing.
+Neither ever stops because of what it found: that is told, and it goes on."""
 
 import collections
 import itertools
@@ -17,15 +22,19 @@ from .sites import (METHOD_NAMES, PLAIN, SECOND, Control, Several, Taken, addres
                     entry_from, join_parts)
 
 WAITING, RUNNING, PAUSED, DONE, FAILED = "waiting", "running", "paused", "done", "failed"
-UNSURE = "unsure"       # couldn't be compared, so it is only downloaded if the person says so
+UNSURE = "unsure"       # couldn't be checked, so it is only downloaded if the person says so
+# what the interface is told about a waiting item, see Item.shown()
+UNCHECKED, NEW, SAME = "unchecked", "new", "same"
 LONGEST_WAIT = 3600     # seconds between tries when a site refuses
-TRIES = 8               # waits in a row before giving up on a site
 PACE = 12               # seconds between videos of a site that has refused before
 AT_ONCE = 40            # videos compared while looking at a list; longer ones wait for the queue
 PROBE = 60              # videos spread over a long list to see if comparing works at all
 HOPELESS = 5            # videos in a row that no method can read before the others aren't tried
+SILENT = 3              # videos without an answer in one go that could mean the site has had enough
 BATCH = 40              # videos asked about per run of the downloader
 SPARE = 500_000_000     # bytes to leave free on the disk
+ANSWERS = FINAL - set(WAIT)     # a site that says one of these about a video still works
+COUNTS = ("done", "have", "same", "new", "unknown", "failed")
 EMPTY_ENTRY = {"id": None, "site": None, "title": None, "duration": None, "uploader": None,
                "thumb": None, "live": False, "state": "new", "path": None}
 
@@ -46,7 +55,9 @@ class Hold:
         self.row = 0            # connection failures since something last worked
         self.worked = 0         # when that was
         self.good = None        # a video whose check worked
+        self.readable = False   # and that could be read, not only its page
         self.blamed = False     # a refusal was put down to one video since then
+        self.trying = None      # the download that finds out if the site answers again, and `until`
 
 
 class Sample:
@@ -55,14 +66,14 @@ class Sample:
     def __init__(self):
         self.seen = self.unsure = self.matched = 0
         self.hopeless = 0           # in a row, that couldn't even be looked at one by one
-        self.judged = self.warned = False
+        self.row = []               # those, with nothing that worked since
         self.reasons = collections.Counter()
 
 
 def summary(counts):
     parts = [f"{counts['new']} new", f"{counts['have']} already here"]
     if counts.get("check"):
-        parts.append(f"{counts['check']} to compare with your files")
+        parts.append(f"{counts['check']} not checked")
     if counts["probably"]:
         parts.append(f"{counts['probably']} probably here")
     return ", ".join(parts)
@@ -87,6 +98,10 @@ class Item:
         self.asked = 0              # times comparing got no answer about it
         self.checked = False        # compared with the folder and the queue
         self.allowed = False        # the person wants it without that
+        self.alone = False          # checked, but there was nothing else in the queue
+        self.go = False             # the person wants it downloaded
+        self.looking = False        # "running" only to be checked
+        self.refused = 0            # times the site didn't let it be downloaded
         self.twin = None            # the item that is the same video
         self.depth = 0              # lists within lists that led here
 
@@ -94,15 +109,32 @@ class Item:
         o = self.options
         return (have.key(self.entry), os.path.normcase(o.folder), o.preset, o.format_id, o.start, o.end)
 
+    def unchecked(self):
+        """Does this still have to be checked? Not if the person chose it
+        although it's here, or wants only a part or another quality."""
+        if self.state != WAITING or self.checked or self.go:
+            return False
+        o, e = self.options, self.entry
+        return not (e.get("live") or o.is_part or o.format_id
+                    or self.listed and e["state"] not in ("new", "check"))
+
+    def shown(self):
+        """The state in the words of the interface."""
+        if self.looking:
+            return UNCHECKED
+        if self.state != WAITING or self.go:
+            return self.state
+        return SAME if self.twin else UNCHECKED if self.unchecked() else NEW
+
     def to_dict(self):
         e = self.entry
         return {"id": self.id, "url": e["url"], "title": e.get("title") or e["url"],
-                "thumb": e.get("thumb"), "state": self.state, "percent": self.percent,
+                "thumb": e.get("thumb"), "state": self.shown(), "percent": self.percent,
                 "speed": self.speed, "eta": self.eta, "size": self.size, "text": self.text,
                 "error": self.error, "path": self.path, "group": self.group,
                 "group_title": self.group_title, "method": METHOD_NAMES[self.method],
                 "live": bool(e.get("live")), "counts": self.counts, "probably": self.probably,
-                "can_finish": self.state == RUNNING and bool(e.get("live"))}
+                "can_finish": self.shown() == RUNNING and bool(e.get("live"))}
 
 
 class Queue:
@@ -112,24 +144,33 @@ class Queue:
         self._ids = itertools.count(1)
         self._lock = threading.RLock()
         self._wake = threading.Condition(self._lock)
-        self._running = False
         self._workers = 0
+        self._limit = 0
         self._closed = False
         self._holds = {}            # host -> Hold
-        self._notice = None         # why the queue stopped or is waiting
+        self._notice = None         # why nothing happens right now
         self._comparers = {}        # (folder, kind) -> Comparer
-        self._checking = None       # Control of the comparing that is going on
-        self._check = None          # its counts
+        self._checking = None       # Control of the check that is going on
+        self._scope = None          # ids it is about, None for all
+        self._again = False         # asked for while one was still stopping
+        self._check = None          # the counts of the last check
+        self._follow = False        # download what the check finds to be new
+        self._busy = False          # told the interface that it is downloading
         self._told = 0              # when they were last sent
-        self._clear = False         # everything was checked, so downloads may start
         self._samples = {}          # (folder, kind, host) -> Sample
         self._on_saved = []
 
     # -------------------------------------------------------------- telling
     def snapshot(self):
         with self._lock:
-            return {"items": [i.to_dict() for i in self._items], "running": self._running,
+            return {"items": [i.to_dict() for i in self._items],
+                    "checking": bool(self._checking), "downloading": self._downloading(),
                     "notice": self._notice, "check": self._check}
+
+    def _downloading(self):
+        return bool(self._follow and self._checking) or any(
+            i.state == RUNNING and not i.looking or i.go and i.state == WAITING and not i.twin
+            for i in self._items)
 
     def on_saved(self, fn):
         """fn(path, entry) after each finished download, on its thread. For
@@ -151,11 +192,10 @@ class Queue:
 
     # ------------------------------------------------------------- commands
     def add(self, entries, options):
+        """Put videos in the queue. This starts nothing."""
         o = Options.make(options, self.app.get_settings(), self.app.workdir)
         with self._lock:
             out = self._insert([self._entry(e) for e in entries], o)
-            if self._running:
-                self._staff()
         self._tell_queue()
         return [i.to_dict() for i in out]
 
@@ -169,13 +209,18 @@ class Queue:
                             str(e.get("url") if isinstance(e, dict) else e))
         return dict(EMPTY_ENTRY, **dict(e, url=clean_url(e["url"])))
 
-    def _insert(self, entries, o, at=None, group=None, title=None, depth=0):
+    def _insert(self, entries, o, at=None, group=None, title=None, parent=None):
         """Add entries that aren't waiting or running already."""
         taken = {i.key(): i for i in self._items if i.state in (WAITING, RUNNING, PAUSED, UNSURE)}
         out, fresh = [], []
         for e in entries:
             item = Item(f"d{next(self._ids)}", e, o, group, title)
-            item.depth = depth
+            # one video by itself has nothing more to be checked
+            item.alone = item.checked = len(entries) == 1 and not parent and (
+                bool(e.get("compared")) or bool(e.get("site")) and e["state"] == "new")
+            if parent:
+                item.depth = parent.depth + 1
+                item.go = item.checked = item.allowed = parent.go
             same = taken.get(item.key())
             if same is None:
                 taken[item.key()] = item
@@ -183,45 +228,165 @@ class Queue:
             out.append(same or item)
         at = len(self._items) if at is None else at
         self._items[at:at] = fresh
+        if parent and self._scope is not None:
+            self._scope.update(i.id for i in fresh)
+        if fresh:                   # those that aren't alone any more
+            for i in self._items:
+                if i.alone and len(self._items) > 1:
+                    i.alone = False
+                    i.checked = i.checked and (i.go or i.state != WAITING)
         self._wake.notify_all()
         return list(dict.fromkeys(out))
 
-    def start(self):
+    def check(self, ids=None):
+        """Compare videos with the folder and with the rest of the queue. Without
+        ids those that weren't checked, or couldn't be."""
         with self._lock:
             if self._closed:
                 return
-            if not self._running:
-                self._clear = False
-            self._running, self._notice = True, None
-            for h in self._holds.values():      # the person wants to try now
-                h.until = 0
-            self._staff()
+            for i in self._items if ids is None else self._find(ids):
+                if i.go or i.shown() not in (UNCHECKED, UNSURE) + ((NEW, SAME) if ids is not None else ()):
+                    continue
+                if not i.looking:
+                    i.state, i.twin, i.checked, i.allowed, i.asked, i.failed_at = WAITING, None, False, False, 0, 0
+                    i.text = ""
+            if not self._going_on():
+                self._follow, self._scope = False, None if ids is None else set(ids)
+            elif ids is None or self._scope is None:
+                self._scope = None
+            else:
+                self._scope.update(ids)
+            for s in self._samples.values():
+                s.hopeless, s.row = 0, []
+            self._try_now()
+            self._again = True
+            self._start_check()
+        self._tell_queue()
+
+    def _going_on(self):
+        """Is a check going on, or about to, that wasn't stopped?"""
+        return bool(self._checking) and (self._again or not self._checking.cancelled)
+
+    def stop_check(self):
+        """What was found so far stays."""
+        with self._lock:
+            self._again = self._follow = False
+            if not self._downloading():
+                self._notice = None
+            if self._checking:
+                self._checking.stop()
+            looking = [i for i in self._items if i.looking]
+        self._halt(looking, WAITING)
+        self._tell_queue()
+
+    def _start_check(self):
+        if self._again and not self._checking and not self._closed and self._todo():
+            self._again = False
+            self._checking = Control()
+            threading.Thread(target=self._check_all, args=(self._checking,), daemon=True).start()
+
+    def _todo(self):
+        return [i for i in self._items if i.unchecked() and (self._scope is None or i.id in self._scope)]
+
+    def try_now(self):
+        """End every site's break, for what is going on already."""
+        with self._lock:
+            self._try_now()
             self._wake.notify_all()
         self._tell_queue()
 
-    def _staff(self):
+    def _try_now(self):
+        """The person wants something now, so no site rests any longer."""
+        self._notice = None
+        for h in self._holds.values():
+            h.until = 0
+
+    def download(self, ids=None, unchecked=False):
+        """Download exactly these, whatever is known about them. Without ids the
+        ones that were checked and are new, or with `unchecked` the ones that
+        weren't checked or couldn't be. While a check is going on, what it
+        finds to be new follows."""
+        with self._lock:
+            if self._closed:
+                return
+            wanted = (UNCHECKED, UNSURE) if unchecked else (NEW,)
+            chosen = self._find(ids) if ids is not None else [i for i in self._items if i.shown() in wanted]
+            looking = [i for i in chosen if i.looking]
+            by_id, ids_ = {i.id: i for i in self._items}, {i.id for i in chosen}
+            for i in chosen:
+                self._choose(i, by_id.get(i.twin), ids_)
+            if ids is None and not unchecked:
+                self._follow = self._going_on()
+            self._try_now()
+            self._hire()
+        self._halt(looking, WAITING)
+        self._tell_queue()
+
+    def _choose(self, i, first, chosen):
+        """`first` is the item that is the same video, if there is one."""
+        if i.go and i.state == WAITING or i.state == RUNNING and not i.looking or i.counts:
+            return
+        unsure = i.state == UNSURE
+        if first and (first.id in chosen or first.go and len(chosen) > 1):
+            i.state, i.text = WAITING, same_as(first)       # the other one is it
+            return
+        if first and not first.go and first.state != RUNNING:
+            # this one goes first, and the other one is the same as it
+            for t in self._items:
+                if t.twin == first.id:
+                    t.twin = i.id
+            first.twin = i.id
+            c = self._comparers.get(self._place(i.options))
+            if c:
+                c.replace(i.key()[0], first.key()[0])
+            if first.state == WAITING:
+                first.text = same_as(i)
+        if i.state == DONE:         # wanted again, so it becomes a second copy
+            i.entry = dict(i.entry, state="have")
+            i.path = i.percent = i.size = None
+        if not i.looking:
+            i.state = WAITING
+        i.allowed = i.allowed or not i.checked or unsure or bool(first and first.go)
+        i.go, i.checked, i.twin, i.error, i.text, i.refused = True, True, None, None, "", 0
+
+    def stop_download(self):
+        """What was running keeps its part files and carries on from there the
+        next time."""
+        with self._lock:
+            running = self._drop()
+            if not self._going_on():
+                self._notice = None
+        self._halt(running, WAITING)
+        self._tell_queue()
+
+    def _drop(self):
+        """Nothing is wanted any more. Returns what is still running."""
+        self._follow = False
+        for i in self._items:
+            if i.go and i.state != PAUSED:
+                i.go = False
+                if i.state == WAITING:
+                    self._put_back(i)
+        return [i for i in self._items if i.state == RUNNING and not i.looking]
+
+    @staticmethod
+    def _put_back(item):
+        """Not to be downloaded now: it is again what it was before."""
+        if item.state == WAITING and not item.twin:
+            item.text = ""
+        if item.allowed:
+            item.checked = item.allowed = False
+
+    def _hire(self):
         try:
             wanted = max(1, min(6, int(self.app.get_settings().get("parallel") or 2)))
         except (TypeError, ValueError):
             wanted = 2
+        self._limit = wanted
         while self._workers < wanted:
             self._workers += 1
             threading.Thread(target=self._work, args=(self._workers,), daemon=True).start()
-        self._limit = wanted
-        if not self._checking and any(self._to_check(i) for i in self._items):
-            self._checking = Control()
-            threading.Thread(target=self._check_all, args=(self._checking,), daemon=True).start()
-
-    def stop(self):
-        """Stop everything. What was running waits, and carries on from where
-        it was the next time."""
-        with self._lock:
-            self._running = False
-            if self._checking:
-                self._checking.stop()
-            running = [i for i in self._items if i.state == RUNNING]
-        self._halt(running, WAITING)
-        self._tell_queue()
+        self._wake.notify_all()
 
     def pause(self, ids):
         with self._lock:
@@ -237,37 +402,34 @@ class Queue:
             for i in self._find(ids):
                 if i.state == PAUSED:
                     i.state, i.text = WAITING, ""
+                    if i.twin or i.unchecked():
+                        continue
+                    i.go = i.checked = True
                 elif i.state == RUNNING and i.intent == PAUSED:
                     i.intent = WAITING
-        self.start()
+            self._try_now()
+            self._hire()
+        self._tell_queue()
 
-    def retry(self, ids, options=None):
+    def retry(self, ids=None, options=None):
+        """Do again what failed, the check or the download."""
+        checks = []
         with self._lock:
-            for i in self._find(ids):
-                if i.state == FAILED:
-                    if options:
-                        values = dict(vars(i.options), **options)
-                        i.options = Options.make(values)
-                    i.state, i.error, i.text, i.percent = WAITING, None, "", None
-                    i.checked, i.asked, i.failed_at = i.allowed, 0, 0
-        self.start()
-
-    def allow(self, ids=None):
-        """Download videos that couldn't be compared anyway."""
-        with self._lock:
-            for i in list(self._items) if ids is None else self._find(ids):
-                if i.state != UNSURE:
+            for i in self._items if ids is None else self._find(ids):
+                if i.state != FAILED:
                     continue
-                i.state, i.text, i.checked, i.allowed = WAITING, "", True, True
-                first = next((x for x in self._items if x.id == i.twin), None)
-                if first and first.state == UNSURE:     # that one stays, so this one goes first
-                    for t in self._items:
-                        if t.twin == first.id:
-                            t.twin = i.id
-                    first.twin, i.twin = i.id, None
-                elif first:
-                    i.text = same_as(first)
-            self._wake.notify_all()
+                if options:
+                    i.options = Options.make(dict(vars(i.options), **options))
+                i.state, i.error, i.text, i.percent = WAITING, None, "", None
+                i.asked = i.failed_at = i.refused = 0
+                if i.checked:
+                    i.go = True
+                else:
+                    checks.append(i.id)
+            self._try_now()
+            self._hire()
+        if checks:
+            self.check(checks)
         self._tell_queue()
 
     def caught(self, page, media, title):
@@ -282,8 +444,9 @@ class Queue:
                 item = Item(f"d{next(self._ids)}", entry, options)
                 self._items.append(item)
             item.entry, item.listed = entry, True
-            item.state, item.error, item.text, item.checked = WAITING, None, "", False
-        self.start()
+            item.state, item.error, item.text, item.go = WAITING, None, "", item.checked
+            self._hire()
+        self._tell_queue()
         return item.to_dict()
 
     def finish(self, ids):
@@ -321,7 +484,7 @@ class Queue:
 
     def close(self):
         with self._lock:
-            self._closed, self._running = True, False
+            self._closed = True
             if self._checking:
                 self._checking.stop()
             running = [i for i in self._items if i.state == RUNNING]
@@ -347,17 +510,12 @@ class Queue:
                     if self._closed or number > self._limit:
                         self._workers -= 1
                         return
-                    item, pause = self._next() if self._running else (None, None)
+                    item, pause = self._next()
                     if item:
+                        self._busy = True
                         break
-                    if self._running and pause is None \
-                            and not any(i.state == RUNNING for i in self._items):
-                        self._running = False
-                        ended = True
-                        self._sum_up()
-                    else:
-                        ended = False
-                    if ended:
+                    if self._busy and not self._downloading():
+                        self._busy = self._follow = False
                         self._tell_queue()
                     self._wake.wait(pause)
                 item.state, item.intent, item.error = RUNNING, None, None
@@ -367,30 +525,31 @@ class Queue:
             self._run(item)
             with self._lock:
                 item.control = None
+                hold = self._holds.get(host_of(item))
+                if hold and hold.trying == (item, hold.until):
+                    # it was stopped, or failed because of itself: another one may try
+                    hold.trying, hold.until = None, 0
                 self._wake.notify_all()
             self._tell(item)
 
     def _next(self):
         """The next item whose site isn't resting, or how long to wait."""
         now, soonest = time.time(), None
-        if not self._clear:         # nothing is downloaded before all of it was checked
-            if self._checking:
-                return None, 60
-            self._clear = not any(self._to_check(i) for i in self._items)
         # one that failed goes last, so that it can't hold up the others
         for i in sorted(self._items, key=lambda i: i.failed_at):
-            if i.state != WAITING or i.twin or self._to_check(i):
+            if i.state != WAITING or i.twin or not i.go or i.looking:
                 continue
             hold = self._holds.get(host_of(i))
             if hold is None or hold.until <= now:
                 if hold and (hold.pace or hold.tries):
                     # one at a time until the site answers again
-                    hold.until = now + (max(hold.pace, 5) if not hold.tries else 120)
+                    hold.until = now + (hold.pace if not hold.tries else 120)
+                    hold.trying = (i, hold.until) if hold.tries else None
                 self._notice = None
                 return i, None
             soonest = hold.until if soonest is None else min(soonest, hold.until)
         if soonest is None:
-            return None, 60 if self._checking else None
+            return None, None
         return None, max(0.05, soonest - now)
 
     def _rest(self, item, exc):
@@ -399,14 +558,16 @@ class Queue:
         code = getattr(exc, "code", None)
         with self._lock:
             if code == "no_space":
-                self._running = False
-                self._notice = "The disk is full. Make room, then start the queue again."
-                item.text = "Waiting for room on the disk"
-                others = [i for i in self._items if i.state == RUNNING and i is not item]
+                self._notice = "The disk is full, so downloading stopped. Make room, then press Download."
+                others = [i for i in self._drop() if i is not item]
             elif code in WAIT:
                 host = host_of(item)
-                if not any(i.state == WAITING and host_of(i) == host for i in self._items):
-                    return False
+                if not item.unchecked():
+                    # one that is left over is tried a few times, unless the connection fails
+                    item.refused += 1
+                    if (code == "network" or item.refused > 3) and not any(
+                            i.go and i.state == WAITING and host_of(i) == host for i in self._items):
+                        return False
                 hold = self._holds.setdefault(host, Hold())
                 others, now = [], time.time()
                 if code == "network":
@@ -421,16 +582,12 @@ class Queue:
                 if hold.tries and hold.until > time.time() + 125:
                     return True         # another download has just noticed the same
                 hold.tries += 1
-                if hold.tries > TRIES:
-                    self._running, hold.tries = False, 0
-                    self._notice = f"{exc.message} The queue was stopped after {TRIES} tries."
-                    return True
-                wait = min(LONGEST_WAIT, WAIT[code] * 2 ** (hold.tries - 1))
+                wait = min(LONGEST_WAIT, WAIT[code] * 2 ** min(20, hold.tries - 1))
                 hold.until = time.time() + wait
                 if code != "network":
                     hold.pace = PACE
                 at = time.strftime("%H:%M", time.localtime(hold.until))
-                self._notice = f"{exc.message} The queue tries again at {at}."
+                self._notice = f"{exc.message} The app tries again by itself at {at}."
                 item.text = "Waiting for the site"
             else:
                 return False
@@ -451,15 +608,19 @@ class Queue:
         with self._lock:
             hold = self._holds.setdefault(host, Hold()) if good else self._holds.get(host)
             if hold:
-                hold.good = good or hold.good
+                if good and (good.state != UNSURE or not hold.readable):
+                    hold.good, hold.readable = good, good.state != UNSURE
                 hold.row, hold.worked, hold.blamed = 0, time.time(), False
                 if hold.tries:
-                    hold.tries, hold.until = 0, 0
+                    hold.tries, hold.until, self._notice = 0, 0, None
 
     def _run(self, item, work=None):
         try:
             state, error = (work or self._download)(item) or DONE, None
             self._worked(host_of(item))
+            hold = None if item.looking else self._holds.get(host_of(item))
+            if hold:                    # back to full speed step by step
+                hold.pace = hold.pace * 0.75 if hold.pace > 1 else 0
         except Cancelled:
             state, error = self._stopped(item)
         except Exception as exc:
@@ -468,6 +629,8 @@ class Queue:
             elif self._rest(item, exc):
                 with self._lock:
                     item.state, item.speed, item.eta = WAITING, None, None
+                    if not item.go:
+                        self._put_back(item)
                 self._tell_queue()
                 return
             else:
@@ -484,8 +647,11 @@ class Queue:
                     item.text = "Paused"
             else:
                 item.text = ""
+            if state == WAITING and not item.go and not item.looking:
+                self._put_back(item)
             if state in (DONE, FAILED):
                 self._release(item)
+                item.go = False
 
     def _release(self, item):
         """An item has ended: what becomes of the ones that are the same video?"""
@@ -498,7 +664,7 @@ class Queue:
             first = twins[0]
             first.twin = None
             if first.state == WAITING:
-                first.text = ""
+                first.text, first.go = "", item.go
             for t in twins[1:]:
                 t.twin = first.id
             c = self._comparers.get(self._place(first.options))
@@ -507,18 +673,9 @@ class Queue:
         for t in twins:
             self._tell(t)
 
-    def _sum_up(self):
-        """The queue is through. Say so if videos were left out."""
-        left = [i for i in self._items if i.state == UNSURE]
-        if left and not self._notice:
-            self._notice = (f"{len(left):,} {'video' if len(left) == 1 else 'videos'} couldn't be "
-                            "checked, so nothing was downloaded for them.")
-
     def _stopped(self, item):
         if item.intent != "finish":
-            if item.intent in (WAITING, PAUSED):
-                return item.intent, None
-            return PAUSED if self._running else WAITING, None
+            return PAUSED if item.intent == PAUSED else WAITING, None
         try:
             item.path = self._keep_recording(item)
             self._mark(item.path)
@@ -692,15 +849,6 @@ class Queue:
     def _place(o):
         return os.path.normcase(o.folder), o.kind if o.kind == VIDEO else o.preset
 
-    def _to_check(self, item):
-        """Does this waiting item still have to be compared? Not if the person
-        chose it although it's here, or wants only a part or another quality."""
-        if item.state != WAITING or item.checked:
-            return False
-        o, e = item.options, item.entry
-        return not item.listed or not (
-            e.get("live") or o.is_part or o.format_id or e["state"] not in ("new", "check"))
-
     def _comparer(self, o, files=None, control=None):
         """The Comparer for a folder, with the files that are there now."""
         if files is None:
@@ -715,20 +863,16 @@ class Queue:
         return c
 
     def _check_all(self, control):
-        """Compare everything that waits, before anything is downloaded. Many
-        videos share one run of the downloader, which is far quicker than one
-        each."""
-        done = dict.fromkeys(("done", "have", "same", "new", "unknown"), 0)
-        fresh = {}
+        """Many videos share one run of the downloader, which is far quicker
+        than one each."""
+        done = dict.fromkeys(COUNTS, 0)
+        fresh, c, sample = {}, None, None
         try:
             self._first_tools(control)
             while True:
                 with self._lock:
-                    todo = sorted((i for i in self._items if self._to_check(i)),
-                                  key=lambda i: i.failed_at)
-                    if control.cancelled or not (self._running and todo):
-                        if not todo:
-                            self._clear = self._running = self._running and self._sensible()
+                    todo = sorted(self._todo(), key=lambda i: i.failed_at)
+                    if control.cancelled or not todo:
                         break
                     # one that failed is asked about by itself, after the others
                     first = next((i for i in todo if self._pause(i) <= 0), todo[0])
@@ -739,10 +883,13 @@ class Queue:
                              and i.options.format_args() == first.options.format_args()]
                     sample = self._samples.setdefault((*place, host), Sample())
                     need = PROBE - sample.seen
-                    if not sample.judged and len(group) > need > 0:     # spread over the list
+                    if len(group) > need > 0:       # spread over the list
                         group = [group[int(n * len(group) / need)] for n in range(need)]
-                    batch, pause = group[:BATCH], self._pause(first)
+                    hold, pause = self._holds.get(host), self._pause(first)
+                    # a site that refused is asked about one until it answers again
+                    batch = group[:1 if hold and hold.tries else BATCH]
                 if pause > 0:
+                    self._progress(done, c, "Waiting for the site", sample)
                     control.wait(min(pause, 5))
                     continue
                 if place not in fresh:
@@ -750,21 +897,28 @@ class Queue:
                     fresh[place] = self._comparer(first.options, control=control)
                 c = fresh[place]
                 c.say = lambda text: self._progress(done, c, text)
-                self._progress(done, c)
-                self._check_batch(batch, c, sample, control, done)
-                self._judge(sample)
+                self._progress(done, c, sample=sample)
+                try:
+                    self._check_batch(batch, c, sample, control, done)
+                except Cancelled:
+                    raise
+                except Exception as exc:        # only these; the rest goes on
+                    why = Failure("Something went wrong in the app.", "failed", error_dict(exc)["detail"])
+                    for i in batch:
+                        self._verdict(i, compare.UNKNOWN, why, c, sample, done)
         except Cancelled:
             pass
         except Exception as exc:
             with self._lock:
-                self._running = False
-                self._notice = f"The check before downloading stopped. {error_dict(exc)['message']}"
+                self._notice = f"The check ended early. {error_dict(exc)['message']}"
+                self._again = False
+        self._progress(done, c, sample=sample, running=False)
         with self._lock:
-            self._checking = self._check = None
-            if self._running and any(self._to_check(i) for i in self._items):
-                self._staff()       # started again while this one was stopping
+            self._checking = None
+            self._start_check()         # asked for again while this one was stopping
+            if not self._checking:
+                self._scope, self._again = None, False
             self._wake.notify_all()
-        self.app.emit("downloads.check", None)
         self._tell_queue()
 
     def _first_tools(self, control):
@@ -776,14 +930,14 @@ class Queue:
         hold = self._holds.get(host_of(item))
         return hold.until - time.time() if hold else 0
 
-    def _progress(self, done, c, text=None):
+    def _progress(self, done, c, text=None, sample=None, running=True):
         self._told = time.monotonic()
         with self._lock:
-            left = sum(self._to_check(i) for i in self._items)
-            zero = dict.fromkeys(("done", "have", "same", "new", "unknown"), 0)
-            self._check = dict(zero, **done, total=done["done"] + left, how=c.how() if c else None)
-            if text:
-                self._check["text"] = text
+            self._check = dict(done, total=done["done"] + len(self._todo()), running=running,
+                               how=c.how() if c else None, text=text, note=None)
+            if sample and sample.seen >= 20 and sample.unsure * 2 > sample.seen:
+                self._check["note"] = (f"{sample.unsure:,} of {sample.seen:,} videos couldn't be checked so far. "
+                                       f"{sample.reasons.most_common(1)[0][0]}")
             check = self._check
         self.app.emit("downloads.check", check)
 
@@ -813,6 +967,7 @@ class Queue:
                     by_id[iid], exc.keys = item, [iid]
                     exc.reading = True
                     raise
+            sample.hopeless, sample.row = 0, []
             self._worked(host_of(item), item)
 
         why = {}
@@ -835,6 +990,10 @@ class Queue:
             if self._no_answer(list(by_id.values()), exc, c, sample, control, done):
                 return      # lists that were found are asked about again as well
             why = dict.fromkeys(by_id, exc)
+        silent = [i for iid, i in by_id.items() if getattr(why.get(iid), "code", None) not in ANSWERS]
+        if (len(silent) >= SILENT or silent and len(silent) == len(batch)) \
+                and self._had_enough(silent, why.get(silent[0].id), c, control, done):
+            return
         for item, reason in [(i, None) for i in lists] + [(i, why.get(iid)) for iid, i in by_id.items()]:
             if self._pause(item) > 0:
                 break           # the site wants a break: the rest is asked about after it
@@ -864,6 +1023,25 @@ class Queue:
             self._tell_queue()
         return True
 
+    def _had_enough(self, items, why, c, control, done):
+        """Several videos in a row gave nothing. If one that worked before
+        doesn't either any more, it isn't about them: the site has stopped
+        answering. They stay unchecked, and are asked about after a break."""
+        hold = self._holds.get(host_of(items[0]))
+        if not hold or not hold.good or hold.good in items or self._still_works(items[0], c, control):
+            return False
+        with self._lock:
+            for i in items:
+                if i.state == UNSURE:           # judged too early
+                    i.state, i.checked, i.text = WAITING, False, ""
+                    done["done"] -= 1
+                    done["unknown"] -= 1
+                i.failed_at = time.time()
+        reason = f" ({why.message.rstrip('.')})" if why else ""
+        self._rest(items[0], Failure(f"The site stopped answering{reason}.", "too_many"))
+        self._tell_queue()
+        return True
+
     def _still_works(self, item, c, control):
         """Is it only this video? Ask for one that worked before."""
         hold = self._holds.get(host_of(item))
@@ -871,8 +1049,11 @@ class Queue:
         if not good or good is item:
             return False
         o = good.options
-        info = self.sites.again(good.entry, control, o.sign_in, o.format_args())
-        return bool(info) and c.readable(info)
+        info, why = self.sites.again(good.entry, control, o.sign_in, o.format_args())
+        if why and why.code in ANSWERS:     # that one is gone, but the site does answer
+            hold.good, hold.readable = None, False
+            return True
+        return bool(info) and (not hold.readable or c.readable(info))
 
     def _look_alone(self, item, why, c, sample, control, done):
         """A link that the quick way had no answer for, or that is a list."""
@@ -880,6 +1061,15 @@ class Queue:
         if why and why.code in (FINAL | NEEDS_SIGN_IN) - set(WAIT):
             return self._fail(item, why, done)
         if sample.hopeless >= HOPELESS:
+            if sample.row:
+                row, sample.row = sample.row, []
+                if self._had_enough([*row, item], why, c, control, done):
+                    sample.hopeless, sample.unsure = 0, max(0, sample.unsure - len(row))
+                    sample.seen -= len(row)
+                    return None
+                hold = self._holds.get(host_of(item))
+                if hold and hold.good:          # it is about these, so the next are tried again
+                    sample.hopeless = 0
             return self._verdict(item, compare.UNKNOWN, why, c, sample, done)
         result = {}
 
@@ -904,6 +1094,7 @@ class Queue:
             if item.state != WAITING:
                 return None
             item.state, item.intent, item.control = RUNNING, None, Control(lambda: control.cancelled)
+            item.looking = True
         self._tell(item)
 
         def attempt(item):
@@ -918,9 +1109,14 @@ class Queue:
                 result["why"] = exc
                 return WAITING
         self._run(item, attempt)
-        item.control = None
+        with self._lock:
+            item.control, item.looking = None, False
         self._tell(item)
         control.check()
+        if item.go:                     # wanted without a check in the meantime
+            with self._lock:
+                self._wake.notify_all()
+            return None
         if item.state != WAITING:       # a list was opened, or it failed
             done["done"] += item.state in (DONE, FAILED)
             if item.state == FAILED:
@@ -930,7 +1126,7 @@ class Queue:
         elif "wait" in result:
             self._no_answer([item], result["wait"], c, sample, control, done)
         elif result.get("infos"):
-            sample.hopeless = 0
+            sample.hopeless, sample.row = 0, []
             try:
                 self._check_one(item, result["infos"], result.get("entry"), c, sample, done)
                 self._worked(host_of(item), item)
@@ -941,11 +1137,14 @@ class Queue:
                     self._verdict(item, compare.UNKNOWN, exc, c, sample, done)
         else:
             sample.hopeless += 1
+            sample.row.append(item)
             self._verdict(item, compare.UNKNOWN, result.get("why") or why, c, sample, done)
         return None
 
     def _check_one(self, item, infos, entry, c, sample, done):
         """infos: the video's details, or one for each video of a post."""
+        if item.go:
+            return None
         if not item.listed and entry:
             if not self._identify(item, entry):
                 item.state, item.checked = DONE, True
@@ -954,7 +1153,7 @@ class Queue:
             here = c.named(item.entry)
             if here:
                 return self._verdict(item, compare.HAVE, here, c, sample, done)
-        if not self._to_check(item):    # live, or a part: nothing to compare
+        if not item.unchecked():        # live, or a part: nothing to compare
             done["done"] += 1
             return None
         key, place = item.key()[0], self._place(item.options)
@@ -975,7 +1174,7 @@ class Queue:
         video in the queue that is the same, or why it couldn't be compared."""
         key = item.key()[0]
         with self._lock:
-            if item.state != WAITING:       # paused or removed in the meantime
+            if not item.unchecked():        # paused, or chosen without a check
                 return
             if state == compare.SAME:
                 place = self._place(item.options)
@@ -996,12 +1195,15 @@ class Queue:
             if state == compare.HAVE:
                 item.state, item.text, item.path = DONE, "Already here", detail
                 item.percent = 100.0
+                self._release(item)
             elif state == compare.NEW:
-                item.text = "New"
+                item.text, item.go = "", self._follow
+                if item.go:
+                    self._hire()
             elif state == compare.UNKNOWN:
                 reason = detail.message if isinstance(detail, Failure) else \
                     "The site doesn't let the app read enough of this video."
-                item.state, item.text = UNSURE, f"Couldn't be compared. {reason}"
+                item.state, item.text = UNSURE, f"Couldn't be checked. {reason}"
                 sample.reasons[reason] += 1
                 for t in self._items:       # what is the same can't be told either
                     if t.twin == item.id and t.state == WAITING:
@@ -1015,44 +1217,18 @@ class Queue:
             sample.matched += state == compare.HAVE
         self._tell(item)
         if time.monotonic() - self._told > 0.3:
-            self._progress(done, c)
+            self._progress(done, c, sample=sample)
 
     def _fail(self, item, exc, done):
         with self._lock:
-            if item.state != WAITING:
+            if not item.unchecked():
                 return
             item.error = dict({"action": "retry"}, **error_dict(exc))
             item.state, item.text = FAILED, item.error["message"]
             done["done"] += 1
+            done["failed"] += 1
             self._release(item)
         self._tell(item)
-
-    def _judge(self, sample):
-        """After a first sample: can the videos of this site be compared at all?"""
-        with self._lock:
-            if sample.judged or sample.seen < PROBE:
-                return
-            sample.judged = True
-            if sample.unsure * 2 <= sample.seen:
-                return
-            self._running = False
-            self._notice = (f"{sample.unsure} of the first {sample.seen} videos couldn't be compared with "
-                            f"your files, so nothing was downloaded. {sample.reasons.most_common(1)[0][0]} "
-                            "Start again to check the rest.")
-
-    def _sensible(self):
-        """Everything was checked. Better ask when a long list and a full
-        folder have nothing in common."""
-        for (folder, kind, host), s in self._samples.items():
-            c = self._comparers.get((folder, kind))
-            if s.warned or s.matched or s.seen - s.unsure < PROBE or not c or len(c.paths) < PROBE:
-                continue
-            s.warned = True
-            self._notice = (f"None of the {s.seen - s.unsure:,} videos that were compared match one of your "
-                            f"{len(c.paths):,} files, so nothing was downloaded yet. If that is "
-                            "right, start again to download them.")
-            return False
-        return True
 
     def _room(self, item, folder):
         """Stop before the disk is full, not halfway through a video."""
@@ -1081,12 +1257,11 @@ class Queue:
         with self._lock:
             if item not in self._items:
                 return
-            self._insert(new, o, self._items.index(item) + 1, item.id, found["title"],
-                         item.depth + 1)
+            self._insert(new, o, self._items.index(item) + 1, item.id, found["title"], item)
             item.counts = counts
             item.probably = [e for e in found["entries"] if e["state"] == "probably"]
             item.text = summary(counts)
-            self._staff()
+            self._hire()
         self._tell_queue()
         if found.get("incomplete"):     # what was found is queued; trying again gets the rest
             raise Failure(found["incomplete"], "incomplete")
@@ -1125,7 +1300,7 @@ class Queue:
             if info.get("_type") != "playlist":     # its videos are compared in the queue
                 state, e["path"] = c.check(have.key(e), info)
                 if state != compare.UNKNOWN:
-                    e["state"] = state
+                    e["state"], e["compared"] = state, state == compare.NEW
             count[0] += 1
             if progress:
                 progress(count[0], len(todo))

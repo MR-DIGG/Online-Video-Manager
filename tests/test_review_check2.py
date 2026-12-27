@@ -2,7 +2,7 @@
 
 import time
 
-from test_downloads_site import app, media, names, result, site, until, VIDEOS, finish  # noqa: F401
+from test_downloads_site import app, media, names, result, site, start, until, VIDEOS, finish  # noqa: F401
 from test_review_check import other, watch  # noqa: F401
 
 from ovm.downloads import queue
@@ -30,12 +30,12 @@ def test_second_downloader_and_a_file_server_that_wants_a_break(app, site, other
         raise busy(req.full_url, 429)
     monkeypatch.setattr(queue.compare.urllib.request, "urlopen", refuse)
     app.call("downloads.add", {"entries": [f"{site.url}/file/{v}-360.mp4" for v in VIDEOS]})
-    app.call("downloads.start")
+    start(app)
     until(app, lambda items: app.call("downloads.queue")["notice"])
     time.sleep(4)                       # nothing more is asked during the break
     q = app.call("downloads.queue")
-    app.call("downloads.stop")
-    assert len(asked) == 1 and q["notice"] and [i["state"] for i in q["items"]] == ["waiting"] * 4, (len(asked), q)
+    app.call("downloads.stop_check")
+    assert len(asked) == 1 and q["notice"] and [i["state"] for i in q["items"]] == ["unchecked"] * 4, (len(asked), q)
 
 
 def test_many_broken_videos_dont_take_long(app, site, other, monkeypatch):  # noqa: F811

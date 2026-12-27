@@ -193,16 +193,33 @@ def look(app, url):
     return result(app.call("downloads.look", {"url": url}))
 
 
-def finish(app, timeout=120):
-    """Run the queue to its end and return the items."""
-    app.call("downloads.start")
+def settle(app, timeout=120):
+    """Wait until nothing is being checked or downloaded. Returns the items."""
     end = time.time() + timeout
     while time.time() < end:
         q = app.call("downloads.queue")
-        if not q["running"] and not any(i["state"] == "running" for i in q["items"]):
+        if not q["checking"] and not q["downloading"]:
             return q["items"]
         time.sleep(0.05)
     raise AssertionError(q)
+
+
+def check(app, timeout=120):
+    app.call("downloads.check")
+    return settle(app, timeout)
+
+
+def finish(app, timeout=120):
+    """Check everything, then download what is new. Returns the items."""
+    check(app, timeout)
+    app.call("downloads.download")
+    return settle(app, timeout)
+
+
+def start(app):
+    """Both at once: what the check finds to be new is downloaded."""
+    app.call("downloads.check")
+    app.call("downloads.download")
 
 
 def until(app, test, timeout=60):
@@ -246,7 +263,7 @@ def test_same_playlist_again_fetches_only_the_new_entry(app, site):
     app.call("downloads.add", {"entries": [url]})
     items = finish(app)
     assert [i["state"] for i in items] == ["done", "done"], items
-    assert items[0]["text"] == "0 new, 3 already here, 1 to compare with your files"
+    assert items[0]["text"] == "0 new, 3 already here, 1 not checked"
     assert items[1]["group"] == items[0]["id"]
     assert len(names(app)) == 4 and "Fourth song [ddd4].mp4" in names(app)
     assert names(app) == ["Fourth song [ddd4].mp4", "holiday 1.mp4", "holiday 2.mp4", "holiday 3.mp4"]
@@ -258,11 +275,11 @@ def test_unclear_ones_are_left_for_the_person(app, site):
     app.call("downloads.add", {"entries": [site.url + "/list/mix"]})
     items = finish(app)
     assert [i["state"] for i in items] == ["done", "done", "done", "unsure"], items
-    assert "Couldn't be compared" in items[3]["text"] and not any("ccc3" in n for n in names(app))
-    assert "1 video couldn't be checked" in app.call("downloads.queue")["notice"]
+    assert "Couldn't be checked" in items[3]["text"] and not any("ccc3" in n for n in names(app))
+    assert app.call("downloads.queue")["check"]["unknown"] == 1
     site.no_reading = None
-    app.call("downloads.allow")         # the person wants it anyway
-    assert finish(app)[3]["text"] == "Done" and "Third song [ccc3].mp4" in names(app)
+    app.call("downloads.download", {"unchecked": True})         # the person wants it anyway
+    assert settle(app)[3]["text"] == "Done" and "Third song [ccc3].mp4" in names(app)
 
 
 def test_one_video_is_not_fetched_twice(app, site):
@@ -288,19 +305,20 @@ def test_a_link_and_a_playlist_with_the_same_video(app, site):
 
 
 def test_pause_resume_stop_and_order(app, site):
-    site.slow = 0.05
     app.settings.set("parallel", 1)
     ids = [i["id"] for i in app.call("downloads.add", {"entries": [
         site.url + "/watch/ddd4", site.url + "/watch/ccc3", site.url + "/watch/aaa1"]})]
     app.call("downloads.reorder", {"ids": [ids[0], ids[2], ids[1]]})
-    app.call("downloads.start")
+    check(app)
+    site.slow = 0.05
+    app.call("downloads.download")
     until(app, lambda x: x[0]["state"] == "running" and (x[0]["percent"] or 0) > 5)
     app.call("downloads.pause", {"ids": [ids[0]]})
     items = until(app, lambda x: x[0]["state"] == "paused" and x[1]["state"] == "running")
     assert [i["id"] for i in items] == [ids[0], ids[2], ids[1]]
-    app.call("downloads.stop")
-    until(app, lambda x: all(i["state"] in ("waiting", "paused") for i in x))
-    assert not app.call("downloads.queue")["running"]
+    app.call("downloads.stop_download")
+    until(app, lambda x: [i["state"] for i in x] == ["paused", "new", "new"])
+    assert not app.call("downloads.queue")["downloading"]
     site.slow = 0
     app.call("downloads.resume", {"ids": [ids[0]]})
     items = finish(app)
@@ -387,7 +405,7 @@ def test_live_recording_can_be_finished(app, site, tmp_path):
         found = look(app, site.url + "/live/x.m3u8")
         assert found["kind"] == "live"
         app.call("downloads.add", {"entries": found["entries"]})
-        app.call("downloads.start")
+        start(app)
         until(app, lambda x: x[0]["can_finish"] and x[0]["text"] == "Recording")
         time.sleep(8)
         app.call("downloads.finish", {"ids": [app.call("downloads.queue")["items"][0]["id"]]})
@@ -413,12 +431,12 @@ def test_a_site_that_wants_a_break_doesnt_fail_the_whole_queue(app, site, monkey
     monkeypatch.setattr(queue, "PACE", 1)
     site.errors = {v: "This content isn't available, try again later." for v in VIDEOS}
     app.call("downloads.add", {"entries": [f"{site.url}/watch/{v}" for v in VIDEOS]})
-    app.call("downloads.start")
+    start(app)
     end = time.time() + 30
     while not app.call("downloads.queue")["notice"] and time.time() < end:
         time.sleep(0.05)
     q = app.call("downloads.queue")
-    assert "wants a break" in q["notice"] and q["running"]
+    assert "wants a break" in q["notice"] and q["checking"]
     assert not any(i["state"] == "failed" for i in q["items"])
     site.errors = {}
     items = finish(app)
@@ -426,11 +444,11 @@ def test_a_site_that_wants_a_break_doesnt_fail_the_whole_queue(app, site, monkey
     assert app.call("downloads.queue")["notice"] is None
 
 
-def test_a_full_disk_stops_the_queue(app, site, monkeypatch):
+def test_a_full_disk_stops_downloading(app, site, monkeypatch):
     monkeypatch.setattr(queue, "SPARE", 1 << 60)
     app.call("downloads.add", {"entries": [f"{site.url}/watch/{v}" for v in VIDEOS]})
     items = finish(app)
-    assert [i["state"] for i in items] == ["waiting"] * 4
+    assert [i["state"] for i in items] == ["new"] * 4
     assert "disk is full" in app.call("downloads.queue")["notice"] and names(app) == []
     monkeypatch.setattr(queue, "SPARE", 0)
     assert [i["state"] for i in finish(app)] == ["done"] * 4
@@ -482,14 +500,11 @@ def test_a_long_list_is_compared_in_the_queue(app, site, media, monkeypatch):
     assert not [h for h in site.hits if "/api/video" in h or "/file/" in h]
 
 
-def test_nothing_is_downloaded_when_nothing_matches(app, site, media, monkeypatch):
+def test_nothing_stops_when_nothing_matches(app, site, media, monkeypatch):
     monkeypatch.setattr(queue, "PROBE", 2)
     for i in range(2):
         ff("-i", media / "aaa1-180.mp4", "-vf", "negate", "-crf", 30 + i, app.work / f"clip {i}.mp4")
     big_list(site, media, app, monkeypatch, [])
-    finish(app)
-    q = app.call("downloads.queue")
-    assert "None of the 4 videos" in q["notice"] and names(app) == ["clip 0.mp4", "clip 1.mp4"]
     assert [i["state"] for i in finish(app)] == ["done"] * 4 and len(names(app)) == 6
 
 
@@ -498,8 +513,9 @@ def test_the_list_carries_on_after_the_app_was_shut(app, site, tmp_path):
     url = site.url + "/list/mix"
     app.settings.set("parallel", 1)
     app.call("downloads.add", {"entries": look(app, url)["entries"]})
+    check(app)
     site.slow = 0.05
-    app.call("downloads.start")
+    app.call("downloads.download")
     until(app, lambda items: any((i["percent"] or 0) > 60 for i in items))
     app.close()
     # what a crash between two steps leaves: a whole picture without its sound
@@ -527,16 +543,12 @@ def have_sound(path):
                                      capture_output=True, text=True).stdout
 
 
-def test_a_site_that_tells_nothing_stops_the_queue(app, site, media, monkeypatch):
+def test_a_site_that_tells_nothing(app, site, media, monkeypatch):
     """Videos without details were never compared, so they can't count as new."""
     monkeypatch.setattr(queue, "PROBE", 2)
     ff("-i", media / "aaa1-180.mp4", "-vf", "negate", app.work / "clip.mp4")
     big_list(site, media, app, monkeypatch, [])
     site.errors = {v: "HTTP Error 403: Forbidden" for v in VIDEOS}
-    finish(app)
-    q = app.call("downloads.queue")
-    assert "couldn't be compared" in q["notice"] and "refused" in q["notice"], q
-    assert names(app) == ["clip.mp4"]
     items = finish(app)
     assert [i["state"] for i in items] == ["unsure"] * 4 and names(app) == ["clip.mp4"], items
     assert "refused" in items[0]["text"]

@@ -96,7 +96,7 @@ def register(app):
 
     app.api("downloads.add")(lambda entries, options=None: queue.add(entries, options))
     app.api("downloads.queue")(queue.snapshot)
-    for name in ("start", "stop", "pause", "resume", "retry", "allow", "remove", "reorder",
+    for name in ("check", "stop_check", "download", "stop_download", "try_now", "pause", "resume", "retry", "remove", "reorder",
                  "clear_done", "finish"):
         app.api("downloads." + name)(getattr(queue, name))
     app.api("downloads.presets")(lambda: [{"id": k, "label": v[0], "kind": v[1]}

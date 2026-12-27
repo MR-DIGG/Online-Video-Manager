@@ -95,7 +95,7 @@ that need one fail with code `no_window`.
 
 ```
 Entry  {id, site, url, title, duration, uploader, thumb, live, state: "new"|"have"|"probably"|"check", path}
-Item   {id, url, title, thumb, state: "waiting"|"running"|"paused"|"done"|"failed"|"unsure",
+Item   {id, url, title, thumb, state (see below),
         percent, speed, eta, size, text, error: {code,message,detail,action}|null, path,
         group, group_title, can_finish, method}
 Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapters, skip_sponsors,
@@ -104,21 +104,29 @@ Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapter
 
 - `look(url, folder)` → job `{kind: "video"|"playlist"|"channel"|"live", title, url, entries, counts: {new,have,probably,check}, gone, big, incomplete}`.
   `incomplete` is a sentence or null: the site broke the list off partway.
-  `check`: names settle nothing, so files are compared before downloading. `big`: show the list first
+  `new`: not in the folder. In the queue several of them are still `unchecked`, because one can be a repost
+  of another. `check`: names settle nothing, only checking the video itself does
 - `search(query, limit=20, folder)` → job, same shape, kind `"search"`
 - `formats(url)` → job `{formats: [{id,label,height,ext,size}], subtitles: [{lang,name}]}`
-- `add(entries, options)` → Items. `entries` are Entry objects or plain links.
-- `queue()` → `{items, running, notice, check}`: `notice` is a sentence or null (why it stopped or waits),
-  `check` is null or `{done, total, have, same, new, unknown, how, text?}`: the whole queue is compared
-  with the folder and with itself before anything downloads. `same`: posted twice in the queue. `unknown`:
-  couldn't be compared, and ends as state `unsure`, which never downloads by itself; `start()`, `stop()`, `pause(ids)`, `resume(ids)`,
-  `retry(ids, options?)`, `remove(ids)`, `reorder(ids)`, `clear_done()`,
-  `allow(ids=None)` (download `unsure` items anyway, all of them without ids),
-  `finish(ids)` (stop a live recording and keep it)
+- `add(entries, options)` → Items. `entries` are Entry objects or plain links. Starts nothing.
+- Checking and downloading are two things, each started and stopped by itself. Neither starts the other:
+  - `check(ids=None)`: compares videos with the folder and with the rest of the queue, and downloads nothing.
+    Without ids it takes what is `unchecked` or `unsure`. `stop_check()` keeps what was found so far
+  - `download(ids=None, unchecked=False)`: downloads right away. With ids exactly those, whatever their state.
+    Without ids what is `new`, or with `unchecked` what is `unchecked` or `unsure`. During a check, what turns
+    out to be new follows. `stop_download()` puts what was waiting back to `new` or `unchecked`
+- `try_now()`: ends the break a site asked for, for whatever is going on already
+- Item states: `unchecked`, `new` (checked, not here), `waiting` (about to download), `running`, `paused`,
+  `same` (same video as another one in the queue), `unsure` (couldn't be checked), `done`, `failed`
+- `queue()` → `{items, checking, downloading, notice, check}`: `notice` is a sentence or null. `check` stays after
+  it ended: `{running, done, total, have, same, new, unknown, failed, how, text, note}`. `notice` and `note` only
+  inform; nothing stops because of them
+- `pause(ids)`, `resume(ids)`, `retry(ids, options?)` (both go on by themselves), `remove(ids)`, `reorder(ids)`,
+  `clear_done()`, `finish(ids)` (stop a live recording and keep it)
 - `presets()` → `[{id,label,kind}]`, kind is video or audio
 - `tools()` → `[{id,name,version,why}]`; `update_tools()` → job, result
   `{tools, problems: [{id,message,detail}]}`
-- Events: `downloads.item` (Item), `downloads.queue` (same as `queue()`), `downloads.check` (`check` or null)
+- Events: `downloads.item` (Item), `downloads.queue` (same as `queue()`), `downloads.check` (its `check`)
 - `error.action`: `"sign_in"`, `"update_tools"`, `"open_page"`, `"retry"` or null
 - The queue never recycles or deletes a finished file. An exact copy that slipped through stays, with
   the text "Exact copy of …". Texts that start with "Already" or "Same" mean nothing was downloaded

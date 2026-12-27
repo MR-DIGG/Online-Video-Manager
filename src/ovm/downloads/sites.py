@@ -456,18 +456,18 @@ class Sites:
         return reasons
 
     def again(self, entry, control, sign_in=None, fmt=()):
-        """The details of a video that worked before, asked for anew, or None."""
+        """(details, why not) of a video that worked before, asked for anew."""
         with self._lock:
             self._infos.pop(address(entry), None)
         got = []
         try:
             if self.works(entry["url"]) == SECOND:
                 found = self.look(entry["url"], control, sign_in, fmt)
-                return (found.get("files") or [found["info"]])[0]
-            self.details([(0, entry)], control, lambda key, info: got.append(info), sign_in, fmt)
-        except Failure:
-            return None
-        return got[0] if got else None
+                return (found.get("files") or [found["info"]])[0], None
+            why = self.details([(0, entry)], control, lambda key, info: got.append(info), sign_in, fmt)
+        except Failure as exc:
+            return None, exc
+        return (got[0], None) if got else (None, why.get(0))
 
     # ------------------------------------------------- details held in memory
     def info(self, url):

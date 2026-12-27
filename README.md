@@ -2,9 +2,9 @@
 
 A video manager for Windows, in one program.
 
-- **Download**: paste links, search, or give it a whole playlist or channel. It
-  looks at your folder first and gets only what you don't have, also when you
-  renamed the files. When a site refuses, it tries other ways and says why if
+- **Download**: paste links, search, or give it a whole playlist or channel.
+  **Check** finds the videos you already have, also when you renamed the files,
+  and **Download** gets the rest. When a site refuses, it tries other ways and says why if
   none of them work.
 - **Folder**: your files with pictures. Rename many at once (with undo), trim,
   join, convert, shrink, take the sound, move, recycle.

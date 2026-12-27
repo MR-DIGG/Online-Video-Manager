@@ -213,6 +213,11 @@ def use(p, folder, data, out, pid):
         freeze = worst()
         check("a queue of 6,000 appears", ready and freeze < 3000,
               f"{time.time() - began:.1f} s, longest freeze {freeze} ms")
+        foot = page.locator("#download .foot").inner_text()
+        state = call("downloads.queue")
+        check("checking and downloading are separate, and neither starts by itself",
+              "Check 6,000" in foot and "Download 6,000 unchecked" in foot
+              and not state["checking"] and not state["downloading"], foot)
         page.wait_for_timeout(3000)
         tree = [psutil.Process(pid), *psutil.Process(pid).children(recursive=True)]
         for x in tree:
