@@ -57,6 +57,7 @@ class Hold:
         self.good = None        # a video whose check worked
         self.readable = False   # and that could be read, not only its page
         self.blamed = False     # a refusal was put down to one video since then
+        self.trying = None      # the download that finds out if the site answers again, and `until`
 
 
 class Sample:
@@ -286,6 +287,13 @@ class Queue:
 
     def _todo(self):
         return [i for i in self._items if i.unchecked() and (self._scope is None or i.id in self._scope)]
+
+    def try_now(self):
+        """End every site's break, for what is going on already."""
+        with self._lock:
+            self._try_now()
+            self._wake.notify_all()
+        self._tell_queue()
 
     def _try_now(self):
         """The person wants something now, so no site rests any longer."""
@@ -517,6 +525,10 @@ class Queue:
             self._run(item)
             with self._lock:
                 item.control = None
+                hold = self._holds.get(host_of(item))
+                if hold and hold.trying == (item, hold.until):
+                    # it was stopped, or failed because of itself: another one may try
+                    hold.trying, hold.until = None, 0
                 self._wake.notify_all()
             self._tell(item)
 
@@ -532,6 +544,7 @@ class Queue:
                 if hold and (hold.pace or hold.tries):
                     # one at a time until the site answers again
                     hold.until = now + (hold.pace if not hold.tries else 120)
+                    hold.trying = (i, hold.until) if hold.tries else None
                 self._notice = None
                 return i, None
             soonest = hold.until if soonest is None else min(soonest, hold.until)
@@ -876,6 +889,7 @@ class Queue:
                     # a site that refused is asked about one until it answers again
                     batch = group[:1 if hold and hold.tries else BATCH]
                 if pause > 0:
+                    self._progress(done, c, "Waiting for the site", sample)
                     control.wait(min(pause, 5))
                     continue
                 if place not in fresh:

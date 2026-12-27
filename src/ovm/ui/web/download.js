@@ -226,7 +226,8 @@ Screens.download = (() => {
     if (!notice || closed.notice !== notice) closed.notice = null;
     if (!c || c.running) closed.check = false;
     const close = key => h('button.x', { title: 'Close', onclick: () => { closed[key] = key === 'notice' ? notice : true; tell(); } }, '✕');
-    news.replaceChildren(...[notice && !closed.notice && h('div.card.amber', { role: 'status' }, h('div.row', {}, h('div.grow', {}, notice), close('notice'))),
+    news.replaceChildren(...[notice && !closed.notice && h('div.card.amber', { role: 'status' }, h('div.row', {}, h('div.grow', {}, notice),
+        (checking || downloading) && btn('Try again now', () => OVM.call('downloads.try_now'), 's'), close('notice'))),
       c && !closed.check && h('div.card', {}, h('div.row', {}, h('b.grow', {}, c.running ? 'Checking' : c.done < c.total ? 'Checking stopped' : 'Checked'), !c.running && close('check')),
         h('div', {}, `Checked ${num(c.done)} of ${num(c.total)}: ` + [`${num(c.have)} already here`, c.same && `${num(c.same)} posted twice`, `${num(c.new)} new`, c.unknown && `${num(c.unknown)} couldn't be checked`, c.failed && `${num(c.failed)} failed`].filter(Boolean).join(', ')),
         c.running && c.text && h('div.dim', {}, c.text), c.note && h('div.amber', {}, c.note),
@@ -260,7 +261,7 @@ Screens.download = (() => {
     const open = c('unchecked') + c('unsure'), fresh = c('new'), set = (b, k, text) => { b.hidden = !k; b.textContent = text(k.toLocaleString()); };
     set(checkBtn, checking ? 0 : open, k => `Check ${k}`); checkStop.hidden = !checking; checkBtn.classList.toggle('go', !fresh && !downloading);
     // During a check it can be pressed early: what turns out to be new then follows by itself.
-    set(getBtn, downloading ? 0 : fresh, k => `Download ${k} new`); getStop.hidden = !downloading;
+    set(getBtn, fresh, k => `Download ${k} new`); getStop.hidden = !downloading;
     set(blindBtn, open, k => `Download ${k} unchecked`); set(failedBtn, c('failed'), k => `Retry ${k} failed`);
     const landed = items.filter(i => i.state === 'done' && i.path && !skipped(i)).length; landedBtn.hidden = !landed; landedBtn.textContent = `See ${landed} just landed`;
     $('#navQueue').textContent = open + fresh + c('running') + c('waiting') + c('paused') || '';

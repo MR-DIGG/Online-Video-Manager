@@ -143,6 +143,7 @@ def demo_downloads(app):
             threading.Thread(target=runner, daemon=True).start()
         send()
 
+    app.api("downloads.try_now")(lambda: (state.update(notice=None), send()))
     app.api("downloads.stop_check")(lambda: state.update(checking=False))
     app.api("downloads.stop_download")(lambda: state.update(downloading=False))
 

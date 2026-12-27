@@ -302,14 +302,14 @@ class Comparer:
         """What could be compared so far, in plain sentences, or None."""
         out = []
         if self.by_bytes:
-            out.append("This site has the same files, so size and content are compared.")
+            out.append("This site has the same files, so size and content are checked.")
         elif self.matched:
-            out.append("The files here differ from the ones on the site, so the frames inside are compared.")
+            out.append("The files here differ from the ones on the site, so the frames inside are checked.")
         elif self.checked - self.unknown >= 20 and self.paths:
-            out.append(f"None of the {self.checked - self.unknown:,} videos compared so far match a file here.")
+            out.append(f"None of the {self.checked - self.unknown:,} videos checked so far match a file here.")
         if self._index and self._index.unreadable:
             out.append(f"{self._index.unreadable:,} of your files are of a type that can only be "
-                       "compared if they are unchanged.")
+                       "recognized if they are unchanged.")
         return " ".join(out) or None
 
     # ------------------------------------------------------------- one video
