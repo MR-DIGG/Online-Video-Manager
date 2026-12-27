@@ -233,6 +233,10 @@ class Sites:
             order.insert(0, known)
         return order
 
+    def works(self, url):
+        """The method that worked for a site, this session."""
+        return self._works.get(urlparse(url).hostname)
+
     def ladder(self, url, sign_in, attempt, control, say=None):
         """attempt(method) until one works. Raises the most useful Failure."""
         failures = []
@@ -376,8 +380,8 @@ class Sites:
         called from `workers` threads as they come in. Videos the site has
         nothing on are left out; a site that refuses raises its Failure. An
         entry that is itself a list gives only {"_type": "playlist"}. Returns
-        a Failure that says why videos were left out, or None."""
-        problems, reasons = [], []
+        {key: Failure} with why videos were left out, as far as that is known."""
+        problems, reasons = [], {}
 
         def run(chunk):
             urls = {key: e["url"] for key, e in chunk}
@@ -412,8 +416,12 @@ class Sites:
                     if answered:
                         self._works.setdefault(urlparse(url).hostname, method)
                         break
-                if why and len(answered) < len(chunk):
-                    reasons.append(why)
+                left = [(key, e) for key, e in chunk if key not in answered]
+                lines = [x for x in errors.splitlines() if "ERROR:" in x]
+                for key, e in left:
+                    own = [x for x in lines if e["url"] in x or f" {_page_id(e)}: " in x]
+                    if own or why and len(left) == 1:
+                        reasons[key] = explain("\n".join(own) or errors)
             except Exception as exc:
                 problems.append(exc)
 
@@ -440,7 +448,7 @@ class Sites:
         control.check()
         if problems:
             raise problems[0]
-        return reasons[0] if reasons else None
+        return reasons
 
     # ------------------------------------------------- details held in memory
     def info(self, url):
@@ -579,7 +587,9 @@ class Sites:
              "site": meta.get("category"), "duration": None, "uploader": None, "thumb": None,
              "live": False, "state": "new", "path": None, "files": len(files)}
         return {"kind": "video", "title": title, "url": url, "entries": [e], "info": None,
-                "gone": 0, "incomplete": None}
+                "gone": 0, "incomplete": None, "files": [
+                    {"formats": [{"format_id": "file", "url": m[1], "ext": m[2].get("extension"),
+                                  "http_headers": m[2].get("_http_headers") or {}}]} for m in files]}
 
     def _gallery_get(self, entry, options, folder, control, report, again):
         url = entry["url"]
@@ -676,6 +686,10 @@ def _usable(info):
 def _whole(info):
     """The video itself, rather than a link to its page."""
     return not str(info.get("_type") or "video").startswith("url")
+
+
+def _page_id(e):
+    return e.get("id") or e["url"].rstrip("/").rsplit("/", 1)[-1].split("?")[0]
 
 
 def _broke(errors):

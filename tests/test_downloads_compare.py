@@ -14,7 +14,7 @@ if not shutil.which("ffmpeg"):
     pytest.skip("needs ffmpeg", allow_module_level=True)
 
 from ovm.downloads import frames  # noqa: E402
-from ovm.downloads.compare import HAVE, NEW, UNKNOWN, Comparer  # noqa: E402
+from ovm.downloads.compare import HAVE, NEW, SAME, UNKNOWN, Comparer, Remote  # noqa: E402
 from ovm.downloads.options import AUDIO, VIDEO  # noqa: E402
 from ovm.folder.files import scan_folder  # noqa: E402
 
@@ -135,7 +135,7 @@ def test_the_same_size_isnt_enough(web, tmp_path):
     data[len(data) // 2] ^= 1
     (tmp_path / "a.mp4").write_bytes(data)
     c = Comparer(scan_folder(str(tmp_path)), VIDEO)
-    assert c._same_file(form(url, "0.mp4")) is None
+    assert c._same_file(Remote(form(url, "0.mp4"), "vide")) == []
 
 
 def test_a_site_without_ranges_or_with_nothing(web, tmp_path):
@@ -162,3 +162,42 @@ def test_sound(web, tmp_path):
 def test_still_pictures_have_no_fingerprint():
     assert list(frames.keys([900] + [37] * 100, [0])) == []
     assert frames.from_ts(b"junk" * 500) is None and frames.from_fragment(b"junk" * 500) is None
+
+
+@pytest.mark.parametrize("kind", ["whole", "pieces", "mp4 pieces", "apart", "apart, whole header"])
+def test_two_videos_of_the_queue(web, tmp_path, kind):
+    """A repost has its own link and file, but the same content."""
+    d, url, _ = web
+    c = Comparer([], VIDEO)
+    assert [c.check(n, {"formats": forms(url, n)[kind]}, True) for n in (0, 1)] == [(NEW, None)] * 2
+    assert c.check("again", {"formats": forms(url, 1)[kind]}, True) == (SAME, 1)
+    assert c.check(2, {"formats": forms(url, 2)[kind]}, True) == (NEW, None)
+
+
+def test_the_same_picture_with_other_sound(web, tmp_path):
+    d, url, _ = web
+
+    def info(v, a):
+        return {"requested_formats": [{"format_id": "v"}, {"format_id": "a"}], "formats": [
+            form(url, f"{v}-v.mp4", acodec="none", format_id="v"),
+            form(url, f"{a}-a.m4a", vcodec="none", format_id="a")]}
+    c = Comparer([], VIDEO)
+    assert [c.check(k, info(*k), True) for k in ((0, 0), (0, 1), (1, 1))] == [(NEW, None)] * 3
+    assert c.check("again", info(0, 1), True) == (SAME, (0, 1))
+    # the same with a file: a second video may only share it if it sounds the same
+    saved(d, "apart", 2, tmp_path / "clip.mp4")
+    c = Comparer(scan_folder(str(tmp_path)), VIDEO)
+    assert c.check(1, info(2, 2), True)[0] == c.check(2, info(2, 2), True)[0] == HAVE
+    assert c.check(3, info(2, 3), True) == (NEW, None)
+
+
+def test_webm_pieces(web, tmp_path):
+    """Sites often keep the best picture in a .webm, which is saved as .mp4."""
+    d, url, _ = web
+    for n in (0, 1):
+        ff("-i", d / f"{n}.mp4", "-an", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", 8,
+           "-b:v", "300k", "-g", 50, d / f"{n}.webm")
+    ff("-i", d / "0.webm", "-c", "copy", tmp_path / "clip.mp4")
+    c = Comparer(scan_folder(str(tmp_path)), VIDEO)
+    assert c.check(1, {"formats": [form(url, "1.webm", acodec="none")]}, True) == (NEW, None)
+    assert c.check(0, {"formats": [form(url, "0.webm", acodec="none")]}, True)[0] == HAVE

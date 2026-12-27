@@ -48,6 +48,7 @@ class Site:
         self.media = media
         self.lists = {"mix": ["aaa1", "bbb2", "ccc3"]}
         self.errors = {}
+        self.reposts = {}           # id -> the video it really is
         self.no_sizes = False
         self.no_reading = None
         self.equal = False
@@ -132,7 +133,9 @@ class Site:
     def video(self, vid):
         if vid in self.errors:
             return {"error": self.errors[vid]}
-        title, secs, _ = VIDEOS[vid]
+        same, title = vid, VIDEOS[vid][0]
+        vid = self.reposts.get(vid, vid)
+        secs = VIDEOS[vid][1]
         formats = []
         for name, h in ((f"{vid}-a.m4a", None), (f"{vid}-180.mp4", 180), (f"{vid}-360.mp4", 360)):
             f = {"format_id": name.split("-")[1].split(".")[0], "url": f"{self.url}/file/{name}",
@@ -144,7 +147,7 @@ class Site:
             if not self.no_sizes:
                 f["filesize"] = os.path.getsize(self.media / name)
             formats.append(f)
-        return {"id": vid, "title": title, "duration": round(secs), "uploader": "Some: channel",
+        return {"id": same, "title": title, "duration": round(secs), "uploader": "Some: channel",
                 "formats": formats, "subtitles": {"en": [{"ext": "srt", "data":
                 "1\n00:00:01,000 --> 00:00:02,000\nhello\n"}]},
                 "chapters": [{"start_time": 0, "end_time": 3, "title": "Intro"},
@@ -243,7 +246,7 @@ def test_same_playlist_again_fetches_only_the_new_entry(app, site):
     app.call("downloads.add", {"entries": [url]})
     items = finish(app)
     assert [i["state"] for i in items] == ["done", "done"], items
-    assert items[0]["text"] == "1 new, 3 already here"
+    assert items[0]["text"] == "0 new, 3 already here, 1 to compare with your files"
     assert items[1]["group"] == items[0]["id"]
     assert len(names(app)) == 4 and "Fourth song [ddd4].mp4" in names(app)
     assert names(app) == ["Fourth song [ddd4].mp4", "holiday 1.mp4", "holiday 2.mp4", "holiday 3.mp4"]
@@ -254,9 +257,12 @@ def test_unclear_ones_are_left_for_the_person(app, site):
     shutil.copy(site.media / "ccc3-360.mp4", app.work / "x.mp4")
     app.call("downloads.add", {"entries": [site.url + "/list/mix"]})
     items = finish(app)
-    assert items[0]["counts"] == {"new": 2, "have": 0, "probably": 1, "check": 0}
-    assert [e["id"] for e in items[0]["probably"]] == ["ccc3"]
-    assert not any("ccc3" in n for n in names(app))
+    assert [i["state"] for i in items] == ["done", "done", "done", "unsure"], items
+    assert "Couldn't be compared" in items[3]["text"] and not any("ccc3" in n for n in names(app))
+    assert "1 video couldn't be checked" in app.call("downloads.queue")["notice"]
+    site.no_reading = None
+    app.call("downloads.allow")         # the person wants it anyway
+    assert finish(app)[3]["text"] == "Done" and "Third song [ccc3].mp4" in names(app)
 
 
 def test_one_video_is_not_fetched_twice(app, site):
@@ -274,18 +280,10 @@ def test_one_video_is_not_fetched_twice(app, site):
     assert len([n for n in names(app) if "aaa1" in n]) == 2
 
 
-def test_a_playlist_overtakes_a_link_to_the_same_video(app, site, monkeypatch):
-    sites, real = app.downloads.sites, app.downloads.sites.look
-
-    def look_later(url, *args, **kw):
-        if "/watch/" in url:            # until the playlist's videos are queued
-            until(app, lambda items: len(items) == 5)
-        return real(url, *args, **kw)
-    monkeypatch.setattr(sites, "look", look_later)
+def test_a_link_and_a_playlist_with_the_same_video(app, site):
     app.call("downloads.add", {"entries": [site.url + "/watch/ccc3", site.url + "/list/mix"]})
     items = finish(app)
     assert all(i["state"] == "done" for i in items), items
-    assert items[0]["text"] == "Already in the queue"
     assert len(names(app)) == 3, names(app)
 
 
@@ -407,7 +405,7 @@ def test_a_site_that_refuses_is_not_asked_again_and_again(app, site):
         site.errors[v] = "Sign in to confirm you're not a bot"
     site.lists["mix"] = list(VIDEOS)
     found = look(app, site.url + "/list/mix")
-    assert found["counts"]["probably"] == 4     # nothing is downloaded on a guess
+    assert found["counts"] == {"new": 0, "have": 0, "probably": 0, "check": 4}
 
 
 def test_a_site_that_wants_a_break_doesnt_fail_the_whole_queue(app, site, monkeypatch):
@@ -484,14 +482,15 @@ def test_a_long_list_is_compared_in_the_queue(app, site, media, monkeypatch):
     assert not [h for h in site.hits if "/api/video" in h or "/file/" in h]
 
 
-def test_nothing_is_downloaded_when_no_sample_matches(app, site, media, monkeypatch):
+def test_nothing_is_downloaded_when_nothing_matches(app, site, media, monkeypatch):
     monkeypatch.setattr(queue, "PROBE", 2)
-    ff("-i", media / "aaa1-180.mp4", "-vf", "negate", app.work / "clip.mp4")
+    for i in range(2):
+        ff("-i", media / "aaa1-180.mp4", "-vf", "negate", "-crf", 30 + i, app.work / f"clip {i}.mp4")
     big_list(site, media, app, monkeypatch, [])
     finish(app)
     q = app.call("downloads.queue")
-    assert "None of 2 videos" in q["notice"] and names(app) == ["clip.mp4"]
-    assert [i["state"] for i in finish(app)] == ["done"] * 4 and len(names(app)) == 5
+    assert "None of the 4 videos" in q["notice"] and names(app) == ["clip 0.mp4", "clip 1.mp4"]
+    assert [i["state"] for i in finish(app)] == ["done"] * 4 and len(names(app)) == 6
 
 
 def test_the_list_carries_on_after_the_app_was_shut(app, site, tmp_path):
@@ -536,8 +535,11 @@ def test_a_site_that_tells_nothing_stops_the_queue(app, site, media, monkeypatch
     site.errors = {v: "HTTP Error 403: Forbidden" for v in VIDEOS}
     finish(app)
     q = app.call("downloads.queue")
-    assert "nothing to compare" in q["notice"] and "refused" in q["notice"], q
-    assert all(i["state"] == "waiting" for i in q["items"]) and names(app) == ["clip.mp4"]
+    assert "couldn't be compared" in q["notice"] and "refused" in q["notice"], q
+    assert names(app) == ["clip.mp4"]
+    items = finish(app)
+    assert [i["state"] for i in items] == ["unsure"] * 4 and names(app) == ["clip.mp4"], items
+    assert "refused" in items[0]["text"]
 
 
 def test_comparing_goes_on_where_the_second_downloader_worked(app, site, media, monkeypatch):
@@ -545,3 +547,75 @@ def test_comparing_goes_on_where_the_second_downloader_worked(app, site, media, 
     app.downloads.sites._works["127.0.0.1"] = "second"
     items = finish(app)
     assert [i["text"] for i in items].count("Already here") == 1, items
+
+
+def test_reposts_in_the_queue_are_downloaded_once(app, site):
+    """The same video under other links and titles."""
+    site.reposts = {"bbb2": "aaa1", "ddd4": "aaa1"}
+    site.lists["mix"] = list(VIDEOS)
+    app.call("downloads.add", {"entries": look(app, site.url + "/list/mix")["entries"]})
+    items = finish(app)
+    assert [i["state"] for i in items] == ["done"] * 4 and len(names(app)) == 2, (items, names(app))
+    assert sum(i["text"].startswith("Same video as") for i in items) == 2
+    assert len({i["path"] for i in items}) == 2
+    # and the same later on, with another link to what has landed
+    app.call("downloads.clear_done")
+    site.reposts = {"bbb2": "ccc3"}
+    app.call("downloads.add", {"entries": [site.url + "/watch/bbb2"]})
+    assert finish(app)[0]["text"] == "Already here" and len(names(app)) == 2
+
+
+def test_a_repost_of_a_renamed_file(app, site, media, monkeypatch):
+    site.reposts = {"ccc3": "bbb2"}
+    big_list(site, media, app, monkeypatch, ["bbb2"])
+    items = finish(app)
+    assert [i["text"] for i in items] == ["Done", "Already here", "Already here", "Done"], items
+
+
+def test_a_repost_takes_over_when_the_first_one_fails(app, site):
+    site.reposts = {"bbb2": "aaa1"}
+    app.call("downloads.add", {"entries": [f"{site.url}/watch/{v}" for v in ("aaa1", "bbb2")]})
+    download = app.downloads.sites.download
+
+    def broken(entry, *args):
+        if entry["id"] == first[0]:
+            raise queue.Failure("The site refused the download.", "blocked")
+        return download(entry, *args)
+    first = []
+    check = app.downloads._verdict
+
+    def verdict(item, state, *args):
+        if state == "new":
+            first.append(item.entry["id"])
+        return check(item, state, *args)
+    app.downloads._verdict = verdict
+    app.downloads.sites.download = broken
+    items = finish(app)
+    assert sorted(i["state"] for i in items) == ["done", "failed"] and len(names(app)) == 1, items
+
+
+def test_nothing_is_downloaded_before_everything_was_checked(app, site, media, monkeypatch):
+    big_list(site, media, app, monkeypatch, ["bbb2"])
+    log = []
+    download, verdict = app.downloads.sites.download, app.downloads._verdict
+    monkeypatch.setattr(app.downloads.sites, "download", lambda *a: (log.append("get"), download(*a))[1])
+    monkeypatch.setattr(app.downloads, "_verdict", lambda *a: (log.append("check"), verdict(*a))[1])
+    finish(app)
+    assert log == ["check"] * 4 + ["get"] * 3
+
+
+def test_an_exact_copy_goes_to_the_bin_when_it_lands(app, site, media, monkeypatch):
+    """The check can miss one, so finished files are compared as a whole."""
+    app.call("downloads.add", {"entries": [site.url + "/watch/aaa1"]})
+    finish(app)
+    os.rename(app.work / names(app)[0], app.work / "mine.mp4")
+    app.call("downloads.clear_done")
+    app.downloads._comparers.clear()
+    monkeypatch.setattr(queue.compare.Comparer, "check", lambda *a: ("new", None))
+    binned = []
+    monkeypatch.setattr(queue, "recycle", lambda paths: (
+        [(binned.append(p), os.remove(p)) for p in paths], {"done": paths, "failed": []})[1])
+    app.call("downloads.add", {"entries": [site.url + "/watch/aaa1"]})
+    item = finish(app)[0]
+    assert item["text"] == "Already here" and item["path"].endswith("mine.mp4"), item
+    assert names(app) == ["mine.mp4"] and len(binned) == 1
