@@ -835,10 +835,10 @@ class Queue:
             if self._no_answer(list(by_id.values()), exc, c, sample, control, done):
                 return      # lists that were found are asked about again as well
             why = dict.fromkeys(by_id, exc)
-        for item in lists:
-            self._look_alone(item, None, c, sample, control, done)
-        for iid, item in list(by_id.items()):
-            self._look_alone(item, why.get(iid), c, sample, control, done)
+        for item, reason in [(i, None) for i in lists] + [(i, why.get(iid)) for iid, i in by_id.items()]:
+            if self._pause(item) > 0:
+                break           # the site wants a break: the rest is asked about after it
+            self._look_alone(item, reason, c, sample, control, done)
 
     def _no_answer(self, items, exc, c, sample, control, done):
         """The connection failed or the site refused. True if that was dealt
