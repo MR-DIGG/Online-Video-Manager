@@ -64,7 +64,7 @@ def fetch(fmt, start=0, size=PIECE, url=None):
         if exc.code == 429:
             raise explain("HTTP Error 429: Too Many Requests") from exc
         if exc.code >= 500:
-            raise explain(f"HTTP Error {exc.code}") from exc
+            raise Failure("The site is busy.", "network", str(exc)) from exc
         raise Refused(str(exc)) from exc
     except ValueError as exc:
         raise Refused(str(exc)) from exc

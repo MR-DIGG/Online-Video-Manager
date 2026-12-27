@@ -619,6 +619,7 @@ def test_an_exact_copy_stays_and_is_marked(app, site, media, monkeypatch):
     app.call("downloads.add", {"entries": [site.url + "/watch/aaa1"]})
     item = finish(app)[0]
     assert item["state"] == "done" and item["text"].startswith("Exact copy of “mine.mp4”"), item
+    assert item["text"].endswith("You can check it in Clean up.")
     assert len(names(app)) == 2 and marked[1:] == [(item["path"], str(app.work / "mine.mp4"))]
 
 
