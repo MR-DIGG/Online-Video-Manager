@@ -42,10 +42,14 @@ def test_many_broken_videos_dont_take_long(app, site, other, monkeypatch):  # no
     monkeypatch.setattr("test_downloads_site.VIDEOS", dict(VIDEOS, **{v: (v, 6.4, 1) for v in ids}))
     monkeypatch.setitem(queue.WAIT, "network", 1)
     site.errors = {v: "HTTP Error 500: Internal Server Error" for v in ids}
-    t = time.time()
+    # Starting the downloader is what takes long (some 2 s each on Windows,
+    # where a slow build machine makes any limit in seconds a gamble).
+    runs, real = [], sites_module.Sites._json_lines
+    monkeypatch.setattr(sites_module.Sites, "_json_lines",
+                        lambda self, *a, **k: runs.append(1) or real(self, *a, **k))
     app.call("downloads.add", watch(site, *VIDEOS, *ids))
     items = finish(app, 200)
-    assert time.time() - t < 60
+    assert 0 < len(runs) <= 45, len(runs)
     assert sorted({i["state"] for i in items}) == ["done", "failed"]
     assert sum(i["state"] == "done" for i in items) == 4
 
