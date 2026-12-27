@@ -622,6 +622,22 @@ def test_an_exact_copy_stays_and_is_marked(app, site, media, monkeypatch):
     assert len(names(app)) == 2 and marked[1:] == [(item["path"], str(app.work / "mine.mp4"))]
 
 
+def test_clean_up_knows_a_downloaded_copy(app, site, media, monkeypatch):
+    """The queue and Clean up together, nothing pretended between them."""
+    app.call("downloads.add", {"entries": [site.url + "/watch/aaa1"]})
+    mine = str(app.work / "mine.mp4")
+    os.rename(finish(app)[0]["path"], mine)
+    assert app.call("folder.marked") == []
+    app.call("downloads.clear_done")
+    app.downloads._comparers.clear()
+    monkeypatch.setattr(queue.compare.Comparer, "check", lambda *a: ("new", None))
+    app.call("downloads.add", {"entries": [site.url + "/watch/aaa1"]})
+    copy = finish(app)[0]["path"]
+    group, = app.call("folder.marked")
+    assert group["keep"] == mine and [x["path"] for x in group["files"]] == [mine, copy]
+    assert os.path.exists(copy)
+
+
 def test_two_refused_videos_dont_hold_up_the_rest(app, site):
     """A video that worked before tells whether it's the site or the video."""
     (app.work / "other.mp4").write_bytes(b"x")
