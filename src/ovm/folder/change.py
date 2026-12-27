@@ -181,7 +181,7 @@ class Renamer:
 
     def rename(self, items):
         """items: [{path, new}]. All or nothing: a problem changes nothing.
-        "paths" of the answer are the new ones."""
+        "moves" of the answer are pairs of old and new paths."""
         items = [{"path": os.path.abspath(i["path"]), "new": i["new"], "problem": None}
                  for i in items]
         with self._lock:
@@ -191,7 +191,7 @@ class Renamer:
                     i["problem"] = "That file isn't there any more."
             bad = [i for i in items if i["problem"]]
             if bad:
-                return {"done": 0, "paths": [], "failed": [{"path": i["path"], "message": i["problem"]}
+                return {"done": 0, "moves": [], "failed": [{"path": i["path"], "message": i["problem"]}
                                               for i in bad]}
             moves = [(i["path"], os.path.join(os.path.dirname(i["path"]), i["new"]))
                      for i in items if i["new"] != os.path.basename(i["path"])]
@@ -205,7 +205,7 @@ class Renamer:
             if moves:
                 self._last = moves
             return {"done": sum(kind_of(m[0]) != "other" for m in moves), "failed": [],
-                    "paths": [new for _, new in moves]}
+                    "moves": moves}
 
     def undo(self):
         with self._lock:
@@ -226,7 +226,7 @@ class Renamer:
                 raise UserError("The old names couldn't be put back. One of the files may be "
                                 "open in another program.", "undo_failed", str(exc)) from exc
             self._last = []
-            return {"done": sum(kind_of(m[0]) != "other" for m in back), "failed": failed,
+            return {"done": sum(kind_of(m[0]) != "other" for m in back), "failed": failed, "moves": back,
                     "folders": sorted({os.path.dirname(m[0]) for m in back})}
 
     def _with_subtitles(self, moves):

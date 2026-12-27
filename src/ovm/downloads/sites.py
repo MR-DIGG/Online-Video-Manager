@@ -233,6 +233,10 @@ class Sites:
             order.insert(0, known)
         return order
 
+    def works(self, url):
+        """The method that worked for a site, this session."""
+        return self._works.get(urlparse(url).hostname)
+
     def ladder(self, url, sign_in, attempt, control, say=None):
         """attempt(method) until one works. Raises the most useful Failure."""
         failures = []
@@ -375,40 +379,64 @@ class Sites:
         """Full details for several videos, (key, entry). each(key, info) is
         called from `workers` threads as they come in. Videos the site has
         nothing on are left out; a site that refuses raises its Failure. An
-        entry that is itself a list gives only {"_type": "playlist"}."""
-        problems = []
+        entry that is itself a list gives only {"_type": "playlist"}. Returns
+        {key: Failure} with why videos were left out, as far as that is known."""
+        problems, reasons = [], {}
 
         def run(chunk):
             urls = {key: e["url"] for key, e in chunk}
             keys = {url: key for key, url in urls.items()}
             lists = set()
-            method = self._works.get(urlparse(chunk[0][1]["url"]).hostname, PLAIN)
-            if method == SECOND:
-                return
+            answered = set()
 
             def got(info):
                 listing = keys.get(info.get("playlist_webpage_url"))
                 if listing is not None:         # not one video, but a whole list
                     if listing not in lists:
                         lists.add(listing)
+                        answered.add(listing)
                         each(listing, {"_type": "playlist"})
                     return
                 key = keys.get(info.get("original_url"))
                 if key is not None and not info.get("playlist_id") \
                         and not str(info.get("_type") or "").startswith("url"):
+                    answered.add(key)
                     self.remember(urls[key], info, method)
                     each(key, info)
+            url = chunk[0][1]["url"]
             try:
-                _, errors = self._json_lines(
-                    self.base(method, sign_in) + list(fmt)
-                    + ["-j", "--no-playlist", "--flat-playlist", "--ignore-errors", "--ignore-no-formats-error",
-                       "-a", "-"], control, text="".join(u + "\n" for u in urls.values()),
-                    each=got, give_up=REFUSED, keep=False)
-                why = explain(errors) if errors else None
-                if why and why.code in WAIT:
-                    problems.append(why)
+                # the second downloader can't tell enough to compare, even
+                # where it is the one that works for downloading
+                for method in [m for m in self.methods(url, sign_in) if m != SECOND]:
+                    errors = ask(method, urls, got)
+                    why = explain(errors) if errors else None
+                    if why and why.code in WAIT:
+                        # they are asked about in this order
+                        left = [(key, e) for key, e in chunk if key not in answered]
+                        lines = [x for x in errors.splitlines() if "ERROR:" in x]
+                        why.keys = [key for key, e in left if _about(e, lines)] or \
+                            [key for key, e in left[:1]]
+                        problems.append(why)
+                        return
+                    if answered:
+                        self._works.setdefault(urlparse(url).hostname, method)
+                        break
+                left = [(key, e) for key, e in chunk if key not in answered]
+                lines = [x for x in errors.splitlines() if "ERROR:" in x]
+                for key, e in left:
+                    own = _about(e, lines)
+                    if own or why and len(left) == 1:
+                        reasons[key] = explain("\n".join(own) or errors)
             except Exception as exc:
                 problems.append(exc)
+
+        def ask(method, urls, got):
+            return self._json_lines(
+                self.base(method, sign_in) + list(fmt)
+                + ["-j", "--no-playlist", "--flat-playlist", "--ignore-errors",
+                   "--ignore-no-formats-error", "-a", "-"],
+                control, text="".join(u + "\n" for u in urls.values()),
+                each=got, give_up=REFUSED, keep=False)[1]
         todo = []
         for key, e in items:
             known = self.info(address(e))
@@ -425,6 +453,21 @@ class Sites:
         control.check()
         if problems:
             raise problems[0]
+        return reasons
+
+    def again(self, entry, control, sign_in=None, fmt=()):
+        """The details of a video that worked before, asked for anew, or None."""
+        with self._lock:
+            self._infos.pop(address(entry), None)
+        got = []
+        try:
+            if self.works(entry["url"]) == SECOND:
+                found = self.look(entry["url"], control, sign_in, fmt)
+                return (found.get("files") or [found["info"]])[0]
+            self.details([(0, entry)], control, lambda key, info: got.append(info), sign_in, fmt)
+        except Failure:
+            return None
+        return got[0] if got else None
 
     # ------------------------------------------------- details held in memory
     def info(self, url):
@@ -563,7 +606,9 @@ class Sites:
              "site": meta.get("category"), "duration": None, "uploader": None, "thumb": None,
              "live": False, "state": "new", "path": None, "files": len(files)}
         return {"kind": "video", "title": title, "url": url, "entries": [e], "info": None,
-                "gone": 0, "incomplete": None}
+                "gone": 0, "incomplete": None, "files": [
+                    {"formats": [{"format_id": "file", "url": m[1], "ext": m[2].get("extension"),
+                                  "http_headers": m[2].get("_http_headers") or {}}]} for m in files]}
 
     def _gallery_get(self, entry, options, folder, control, report, again):
         url = entry["url"]
@@ -660,6 +705,12 @@ def _usable(info):
 def _whole(info):
     """The video itself, rather than a link to its page."""
     return not str(info.get("_type") or "video").startswith("url")
+
+
+def _about(e, lines):
+    """The error lines that are about this video."""
+    vid = e.get("id") or e["url"].rstrip("/").rsplit("/", 1)[-1].split("?")[0]
+    return [x for x in lines if e["url"] in x or f" {vid}: " in x]
 
 
 def _broke(errors):

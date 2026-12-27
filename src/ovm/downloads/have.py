@@ -85,6 +85,12 @@ def find(folder, e, types):
     return sorted(out) if len(out) >= (e.get("files") or 1) else []
 
 
+def usable(files, kind=VIDEO, types=None):
+    """The files whose contents can be compared."""
+    return [f for f in files if not f.problem and f.has_video == (kind == VIDEO)
+            and (types is None or os.path.splitext(f.path)[1].lower() in types)]
+
+
 def match(entries, files, kind=VIDEO, types=None):
     """([(state, path or None)] for entries [{id, title, ...}], files left over).
 

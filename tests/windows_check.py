@@ -111,9 +111,28 @@ def use(p, folder, data, out, pid):
         check("only the real copy is found", page.locator(".pair").count() == 1)
         shot("cleanup")
         page.click("#cleanup .foot .bad")
+        n = wait(lambda: page.evaluate(PLAYING) == 2)
+        check("the marked file plays next to the one that stays", bool(n), f"{page.evaluate(PLAYING)} playing")
+        shot("cleanup-marked")
+        page.click("#cleanup .foot .bad")       # while both are playing
         page.click("dialog .bad")
         left = lambda: [n for n in os.listdir(folder) if n in ("Clip 03.mp4", "Copy of three.mp4")]  # noqa: E731
         check("the copy goes to the Recycle Bin", bool(wait(lambda: len(left()) == 1)), str(left()))
+        landed = os.path.join(folder, "Just downloaded.mp4")
+        shutil.copy(os.path.join(folder, "Clip 05.mp4"), landed)
+        call("folder.landed", {"path": landed, "same_as": os.path.join(folder, "Clip 05.mp4")})
+        check("a downloaded copy is listed without a search", bool(wait(
+            lambda: page.locator(".group", has_text="Just downloaded").count() == 1)))
+        page.select_option("#cleanup select", "landed")
+        page.click("#cleanup .foot .go")
+        check("only what just landed is checked", bool(wait(
+            lambda: page.locator(".group", has_text="Just landed").count() == 1)))
+        page.click("#cleanup .foot .bad")
+        wait(lambda: page.evaluate(PLAYING) == 2)
+        page.click("#cleanup .foot .bad")
+        page.click("dialog .bad")
+        check("the downloaded copy goes, the older file stays", bool(wait(lambda: not os.path.exists(landed)))
+              and os.path.exists(os.path.join(folder, "Clip 05.mp4")))
 
     def walls():
         page.click("nav >> text=Multiplay")

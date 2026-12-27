@@ -66,13 +66,18 @@ def demo_downloads(app):
         with lock:
             if len(entries) > 200:
                 state["news"] = {"notice": "The site asked for a break. The queue goes on at 21:40.",
-                                 "check": {"done": 1240, "total": 6000, "have": 1050, "new": 190, "unknown": 0,
-                                           "how": "This site gives exact file sizes."}}
+                                 "check": {"done": 1240, "total": 6000, "have": 1050, "same": 12, "new": 170, "unknown": 8,
+                                           "how": "This site has the same files, so size and content are compared."}}
             for e in entries:
                 e = {"title": e, "url": e} if isinstance(e, str) else e
                 state["n"] += 1
                 items.append({"id": state["n"], "url": e["url"], "title": e["title"], "thumb": None, "state": "waiting",
                               "percent": None, "speed": None, "eta": None, "size": None, "text": "", "error": None, "path": None})
+            if len(entries) > 200:
+                items[1].update(state="unsure", text="The site refused to give any details about this video.")
+                items[2].update(state="unsure", text="The site refused to give any details about this video.")
+                items[3].update(text=f"Same video as {items[0]['title']}")
+                items[4].update(state="done", path="/v/x.mp4", text="Already here")
         send()
         return items
 
@@ -115,6 +120,12 @@ def demo_downloads(app):
         def call(ids, options=None):
             fn([i for i in items if i["id"] in ids], ids)
             send()
+    @app.api("downloads.allow")
+    def allow(ids=None):
+        for i in items:
+            if i["state"] == "unsure" and (ids is None or i["id"] in ids):
+                i.update(state="waiting", text="")
+        send()
     change("pause", lambda l, _: [i.update(state="paused") for i in l])
     change("resume", lambda l, _: [i.update(state="waiting") for i in l])
     change("retry", lambda l, _: [i.update(state="waiting", error=None, percent=None) for i in l])
@@ -146,15 +157,16 @@ def demo_folder(app):
     app.api("folder.list")(lambda path, recursive=False: {"path": path, "parent": "/", "dirs": [{"name": "Clips", "path": path}], "files": files})
 
     @app.api("folder.scan")
-    def scan(folders, recursive=True, deep=False):
+    def scan(folders, recursive=True, deep=False, since=None):
         def work(job):
             for i in range(10):
                 job.progress(i * 10, f"Checking {i * 6} of 60")
                 time.sleep(0.05)
             return {"groups": [{"id": "a", "kind": "identical", "why": "Every byte matches", "files": files[0:4:3], "keep": files[0]["path"]},
                                {"id": "b", "kind": "same_video", "why": "Same length and picture", "files": files[4:7], "keep": files[4]["path"]}],
-                    "broken": [{"path": "/v/half.mp4", "why": "Unfinished download"}], "note": None}
+                    "broken": [{"path": "/v/half.mp4", "why": "Unfinished download"}], "note": None, "looked": 60}
         return app.jobs.start("folder.scan", "Looking", work)
+    app.api("folder.marked")(lambda: [])
     app.api("folder.not_duplicates")(lambda paths: None)
 
     app.api("folder.changed_files")(lambda files: [f["path"] for f in files if f["path"] not in [x["path"] for x in demo_files()]])

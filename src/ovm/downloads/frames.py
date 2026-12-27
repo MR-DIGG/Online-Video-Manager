@@ -118,6 +118,38 @@ def from_fragment(data):
     return None
 
 
+def from_webm(data):
+    """Frame sizes in a piece of a .webm, starting at its first cluster."""
+    at = data.find(b"\x1f\x43\xb6\x75")
+    if at < 0:
+        return None
+    tracks, end = {}, len(data)
+    at = _vint(data, at + 4)[1]             # a cluster holds blocks; step inside
+    while at < end - 12:
+        first = data[at]
+        width = 1 if first & 0x80 else 2 if first & 0x40 else 3 if first & 0x20 else 4
+        kind = data[at:at + width]
+        size, body = _vint(data, at + width)
+        if kind in (b"\x1f\x43\xb6\x75", b"\xa0"):    # next cluster, block group
+            at = body
+            continue
+        if size is None or body + size > end:
+            break
+        if kind in (b"\xa3", b"\xa1"):
+            track, inside = _vint(data, body)
+            tracks.setdefault(track, []).append(body + size - inside - 3)
+        at = body + size
+    return max(tracks.values(), key=sum, default=None)
+
+
+def _vint(data, at):
+    """(number or None if unknown, where it ends)"""
+    first = data[at]
+    width = next((n for n in range(1, 9) if first & 0x80 >> n - 1), 8)
+    value = int.from_bytes(data[at:at + width], "big") & (1 << 7 * width) - 1
+    return (None if value == (1 << 7 * width) - 1 else value), at + width
+
+
 def _trun(data, p):
     flags, count = struct.unpack_from(">II", data, p)
     flags &= 0xFFFFFF
@@ -179,6 +211,25 @@ def _as_mp4(data):
     return total
 
 
+def dull(sizes):
+    """Hardly anything moves, as in a song with a still picture. Other songs
+    can have the very same frames."""
+    middle = sorted(sizes)[len(sizes) // 2]
+    return middle < 200 or middle * 200 < max(sizes)
+
+
+def alike(path, track, sizes):
+    """Does a file hold all these frames of a track, and no others?"""
+    have = (frame_sizes(path, track) or [None])[0]
+    if have is None or abs(len(have) - len(sizes)) > EDGE:
+        return False
+    for shift in range(-EDGE, EDGE + 1):
+        a, b = max(0, -shift), min(len(sizes), len(have) - shift)
+        if b - a >= max(CONFIRM, len(sizes) - EDGE) and have[a + shift:b + shift] == sizes[a:b]:
+            return True
+    return False
+
+
 def keys(sizes, starts=()):
     """Places to look a stretch of frames up by."""
     if not starts:          # sound: every frame is alike, so let the sizes pick
@@ -195,19 +246,24 @@ class Index:
     """Which of these files holds a stretch of frames?"""
 
     def __init__(self, paths, track="vide", step=None):
-        self.track, self.paths, self.found = track, paths, {}
+        self.track, self.paths, self.found = track, [], {}
         self.unreadable = 0
         for n, path in enumerate(paths):
             if step:
                 step(n, len(paths))
-            got = frame_sizes(path, track)
-            if not got:
-                self.unreadable += 1
-                continue
-            for _, key in keys(*got):
-                files = self.found.setdefault(key, [])
-                if not files or files[-1] != n:
-                    files.append(n)
+            self.add(path)
+
+    def add(self, path):
+        n = len(self.paths)
+        self.paths.append(path)
+        got = frame_sizes(path, self.track)
+        if not got:
+            self.unreadable += 1
+            return
+        for _, key in keys(*got):
+            files = self.found.setdefault(key, [])
+            if not files or files[-1] != n:
+                files.append(n)
 
     def look(self, sizes, starts=(), whole=False):
         """Paths of the files that contain this stretch, all of it. With

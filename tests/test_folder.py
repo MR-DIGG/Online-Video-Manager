@@ -289,6 +289,54 @@ def test_recycling_copies_checks_again(app, tmp_path):
     assert out["done"] == [group["extras"][0]["path"]]
 
 
+def test_downloaded_copies_wait_for_clean_up(app, tmp_path):
+    old, new, other = (tiny_mp4(tmp_path / n, 5, d) for n, d in
+                       (("Trip 1.mp4", b"same"), ("dl.mp4", b"same"), ("dl2.mp4", b"else")))
+    call = lambda name, **a: app.call("folder." + name, a)      # noqa: E731
+    os.utime(new, (1e9, 1e9))                   # the site's date says it's the older one
+    call("landed", path=new, same_as=old)
+    call("landed", path=other)
+    g, = call("marked")
+    assert g["keep"] == old and [f["path"] for f in g["files"]] == [old, new]
+    assert g["files"][1]["landed"] and os.path.exists(new)
+    # a third copy is one of the first file, even if the second was compared
+    third = tiny_mp4(tmp_path / "dl3.mp4", 5, b"same")
+    call("landed", path=third, same_as=new)
+    assert [f["path"] for f in call("marked")[0]["files"]] == [old, new, third]
+    call("not_duplicates", paths=[old, third])
+    # renaming in the app doesn't lose the mark, nor does undoing it
+    call("rename", items=[{"path": old, "new": "Trip 9.mp4"}, {"path": new, "new": "Trip 10.mp4"}])
+    assert [f["name"] for f in call("marked")[0]["files"]] == ["Trip 9.mp4", "Trip 10.mp4"]
+    call("undo_rename")
+    g, = call("marked")
+    assert finish(call("recycle_copies", groups=[{"kind": g["kind"], "keep": g["files"][0],
+                                                  "extras": g["files"][1:]}]))["done"] == [new]
+    assert call("marked") == [] and os.path.exists(old)
+    fourth = tiny_mp4(tmp_path / "dl4.mp4", 5, b"same")
+    call("landed", path=fourth, same_as=old)
+    os.remove(old)                              # the file it matched is gone: it must stay
+    assert call("marked") == []
+
+
+def test_scan_only_what_came_in(app, tmp_path, monkeypatch):
+    """Copies among the older files are left out, and the older one is kept."""
+    born = {}
+    monkeypatch.setattr("ovm.folder.status._born", lambda st: born.get(st.st_ino, 0))
+    for n, d in (("a", b"aaaa"), ("a2", b"aaaa"), ("b", b"bbbb"), ("c", b"cccc"), ("z", b"bbbb"), ("new", b"dddd")):
+        os.utime(tiny_mp4(tmp_path / f"{n}.mp4", 5, d), (1e9, 1e9))
+    os.utime(tmp_path / "z.mp4", (5e8, 5e8))
+
+    def scan(since=None):
+        r = finish(app.call("folder.scan", {"folders": [str(tmp_path)], "since": since}))
+        return r["looked"], [[f["name"] for f in g["files"]] for g in r["groups"]]
+    assert scan("landed") == (0, [])
+    for n, hours in (("z", 0), ("new", 0), ("c", 30)):
+        born[os.stat(tmp_path / f"{n}.mp4").st_ino] = time.time() + 5 - hours * 3600
+    assert scan("landed") == scan(24) == (2, [["b.mp4", "z.mp4"]])
+    assert scan(168) == (3, [["b.mp4", "z.mp4"]])
+    assert scan() == (6, [["a.mp4", "a2.mp4"], ["b.mp4", "z.mp4"]])
+
+
 # --------------------------------------------------- with real, made-up videos
 def make(path, *args):
     subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args), str(path)], check=True)
@@ -323,6 +371,18 @@ def test_finds_the_same_video_in_other_forms(app, videos):
     assert group["kind"] == "same_video"
     assert {f["name"] for f in group["files"]} == {"a.mp4", "a copy.mkv", "a small.webm"}
     assert not group["keep"].endswith("a small.webm")
+
+
+@ffmpeg
+def test_other_qualities_of_what_came_in(app, videos, monkeypatch):
+    def scan(name):
+        ino = os.stat(videos / name).st_ino
+        monkeypatch.setattr("ovm.folder.status._born", lambda st: (st.st_ino == ino) * 9e9)
+        r = finish(app.call("folder.scan", {"folders": [str(videos)], "deep": True, "since": "landed"}))
+        assert r["looked"] == 1
+        return [{f["name"] for f in g["files"]} for g in r["groups"]]
+    assert scan("b.mp4") == []
+    assert {"a.mp4", "a small.webm"} <= scan("a small.webm")[0]
 
 
 @ffmpeg

@@ -95,7 +95,7 @@ that need one fail with code `no_window`.
 
 ```
 Entry  {id, site, url, title, duration, uploader, thumb, live, state: "new"|"have"|"probably"|"check", path}
-Item   {id, url, title, thumb, state: "waiting"|"running"|"paused"|"done"|"failed",
+Item   {id, url, title, thumb, state: "waiting"|"running"|"paused"|"done"|"failed"|"unsure",
         percent, speed, eta, size, text, error: {code,message,detail,action}|null, path,
         group, group_title, can_finish, method}
 Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapters, skip_sponsors,
@@ -109,14 +109,19 @@ Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapter
 - `formats(url)` → job `{formats: [{id,label,height,ext,size}], subtitles: [{lang,name}]}`
 - `add(entries, options)` → Items. `entries` are Entry objects or plain links.
 - `queue()` → `{items, running, notice, check}`: `notice` is a sentence or null (why it stopped or waits),
-  `check` is null or `{done, total, have, new, unknown, how, text?}`; `start()`, `stop()`, `pause(ids)`, `resume(ids)`,
+  `check` is null or `{done, total, have, same, new, unknown, how, text?}`: the whole queue is compared
+  with the folder and with itself before anything downloads. `same`: posted twice in the queue. `unknown`:
+  couldn't be compared, and ends as state `unsure`, which never downloads by itself; `start()`, `stop()`, `pause(ids)`, `resume(ids)`,
   `retry(ids, options?)`, `remove(ids)`, `reorder(ids)`, `clear_done()`,
+  `allow(ids=None)` (download `unsure` items anyway, all of them without ids),
   `finish(ids)` (stop a live recording and keep it)
 - `presets()` → `[{id,label,kind}]`, kind is video or audio
 - `tools()` → `[{id,name,version,why}]`; `update_tools()` → job, result
   `{tools, problems: [{id,message,detail}]}`
 - Events: `downloads.item` (Item), `downloads.queue` (same as `queue()`), `downloads.check` (`check` or null)
 - `error.action`: `"sign_in"`, `"update_tools"`, `"open_page"`, `"retry"` or null
+- The queue never recycles or deletes a finished file. An exact copy that slipped through stays, with
+  the text "Exact copy of …". Texts that start with "Already" or "Same" mean nothing was downloaded
 - A playlist link given to `add` becomes a finished Item with `counts` and
   `probably` (Entries to offer); its new videos follow with `group` = its id
 - `catch(url)` → job, result the queued Item: play a page in a window and catch
@@ -135,7 +140,11 @@ or only `new` means sorted in. It is worked out each time and never saved.
 - `list(path, recursive=False)` → `{path, parent, dirs: [{name,path}], files: [File], counts, pattern: {template,next,pad} or null}`. Must be quick: leave `width`/`height` null if they'd cost time.
 - `details(paths)` → job; sends event `folder.details` `[{path,duration,width,height,codec}]` as it goes
 - Pictures at `thumb/?path=<path>` (jpeg, held in memory)
-- `scan(folders, recursive, deep=False)` (exact copies; `deep` also finds the same video in another quality, and broken files) → job `{groups: [{id, kind: "identical"|"same_video"|"maybe", why, files: [File], keep: path}], broken: [{path, why}], note: text or null}`
+- `scan(folders, recursive, deep=False, since=None)` (exact copies; `deep` also finds the same video in another quality, and broken files) → job `{groups: [{id, kind: "identical"|"same_video"|"maybe", why, files: [File], keep: path}], broken: [{path, why}], note: text or null, looked: n}`.
+  `since` looks only for copies of what came in lately: `"landed"` or a number of hours. The files of a group also have `landed`
+- `landed(path, same_as=None)`: Downloads calls it for each file it saved. `same_as` is an older file with the same bytes;
+  the new one stays in the folder and is marked for Clean up. Kept in memory only. Event `folder.marked`
+- `marked()` → groups of those marked downloads, as in `scan`. Recycling only ever happens from Clean up
 - `not_duplicates(paths)` (this session only), `recycle(paths)` → `{done, failed: [{path,message}]}`
 - `recycle_copies([{kind, keep, extras}])` (each `{path,size,mtime,key}`) → job, same result; refuses what changed since the scan.
   `changed_files(files)` → paths that are gone or different
