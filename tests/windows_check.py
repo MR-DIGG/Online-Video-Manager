@@ -53,8 +53,20 @@ def make_videos(folder):
 
 def use(p, folder, data, out, pid):
     browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{PORT}")
-    pages = browser.contexts[0].pages
-    page = next(x for x in pages if "/ui/" in x.url)
+    context = browser.contexts[0]
+
+    def opened():                       # right after connecting, it can still say about:blank
+        return next((x for x in context.pages if "/ui/" in x.url), None)
+
+    def news(seconds):
+        if context.pages:
+            context.pages[0].wait_for_timeout(seconds * 1000)
+        else:
+            context.wait_for_event("page", timeout=20000)
+
+    page = globals()["wait"](opened, pause=news)
+    if not page:
+        sys.exit(f"the main page never showed up: {[x.url for x in context.pages]}")
     page.set_default_timeout(20000)
 
     def wait(test, seconds=20):         # news about windows only arrives this way
