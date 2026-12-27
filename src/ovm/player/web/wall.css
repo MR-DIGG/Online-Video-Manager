@@ -12,7 +12,8 @@ body.idle, body.idle * { cursor: none !important; }
 .tile { position: absolute; overflow: hidden; background: #000; user-select: none; touch-action: none; }
 .tile.empty { background: transparent; }
 .tile video { position: absolute; inset: 0; width: 100%; height: 100%; display: block; filter: var(--color); pointer-events: none; }
-.tile canvas { position: absolute; inset: 0; width: 100%; height: 100%; filter: var(--color); pointer-events: none; }
+/* above the videos, since each new clip is added after it */
+.tile canvas { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; filter: var(--color); pointer-events: none; }
 .tile .title, .tile .bar, .tile .grip { z-index: 1; }
 .tile::after { z-index: 1; content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; }
 .tile.loud::after { box-shadow: inset 0 0 0 2px var(--magenta); }
