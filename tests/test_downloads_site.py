@@ -633,7 +633,9 @@ def test_clean_up_knows_a_downloaded_copy(app, site, media, monkeypatch):
     app.downloads._comparers.clear()
     monkeypatch.setattr(queue.compare.Comparer, "check", lambda *a: ("new", None))
     app.call("downloads.add", {"entries": [site.url + "/watch/aaa1"]})
-    copy = finish(app)[0]["path"]
+    item = finish(app)[0]
+    copy = item["path"]
+    assert item["text"] == "Exact copy of “mine.mp4”. You can check it in Clean up."
     group, = app.call("folder.marked")
     assert group["keep"] == mine and [x["path"] for x in group["files"]] == [mine, copy]
     assert os.path.exists(copy)
