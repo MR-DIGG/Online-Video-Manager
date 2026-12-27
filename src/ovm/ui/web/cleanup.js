@@ -9,10 +9,10 @@ Screens.cleanup = (() => {
     if (job) { job.cancel(); return; }
     scan.textContent = 'Stop'; since = what.value;
     const text = h('div', {}, 'Starting'), bar = h('i'), wrap = h('div.bar.busy', {}, bar);
-    out.replaceChildren(h('div.card', {}, text, wrap)); groups = []; foot();
+    out.replaceChildren(h('div.card', {}, text, wrap)); remember(); groups = []; foot();
     try {
       job = OVM.job('folder.scan', { folders, recursive: deep.checked, deep: other.checked, since: +since || since || null }, j => { text.textContent = j.text; wrap.classList.toggle('busy', j.percent == null); bar.style.width = j.percent == null ? '' : j.percent + '%'; });
-      const r = await job.done; scanned = true; bad = r.broken || []; looked = r.looked; keep = new Map(); on = new Set(); stay = new Set(); add(r.groups); draw(r.note);
+      const r = await job.done; scanned = true; bad = r.broken || []; looked = r.looked; groups = []; keep = new Map(); on = new Set(); stay = new Set(); add(r.groups); draw(r.note);
     } catch (e) { out.replaceChildren(); start(); throw e; }
     finally { job = null; scan.textContent = scanned ? 'Look again' : '▶ Look for duplicates'; foot(); marked(); }
   }), 'go');
@@ -25,7 +25,22 @@ Screens.cleanup = (() => {
   const facts = f => [f.height && `${f.width}×${f.height}`, clock(f.duration), size(f.size)].filter(Boolean).join(' · ');
   const news = f => f.landed && h('span.magenta.small', {}, 'Just landed');
   const thumb = f => f.kind === 'video' && 'thumb/?path=' + encodeURIComponent(f.path);
-  function add(more) { for (const g of more) { groups.push(g); keep.set(g.id, g.keep); if (g.kind === 'identical') on.add(g.id); } }
+  // What was decided by hand, by the file's key: that survives a rename and a new search.
+  const chosen = new Map();
+  function remember(only) {
+    for (const g of groups) for (const f of g.files) if (!only || only.has(f.path)) {
+      const k = keep.get(g.id) === f.path;
+      if (k && f.path !== g.keep) chosen.set(f.key, 'keep'); else if (!k && stay.has(f.path)) chosen.set(f.key, 'stay'); else chosen.delete(f.key);
+    }
+  }
+  function recall(g, files) {
+    for (const f of files) {
+      if (chosen.get(f.key) === 'keep') keep.set(g.id, f.path);
+      if (chosen.get(f.key) === 'stay') stay.add(f.path);
+    }
+    stay.delete(keep.get(g.id));
+  }
+  function add(more) { for (const g of more) { groups.push(g); keep.set(g.id, g.keep); if (g.kind === 'identical') on.add(g.id); recall(g, g.files); } }
 
   // Downloads that turned out to have the bytes of an older file. They are
   // listed without a search, and nothing happens to them until it's asked for.
@@ -39,13 +54,16 @@ Screens.cleanup = (() => {
       // More copies of the same file join its group.
       const fresh = list.filter(g => g.files.slice(1).some(f => !have.has(f.path)));
       if (job || !fresh.length) return;
-      for (const g of fresh) { const old = groups.find(x => x.id === g.id); if (old) old.files.push(...g.files.filter(f => !have.has(f.path))); else add([g]); }
+      for (const g of fresh) {
+        const old = groups.find(x => x.kind === 'identical' && x.files.some(f => f.key === g.files[0].key)), more = g.files.filter(f => !have.has(f.path));
+        if (old) { old.files.push(...more); recall(old, more); } else add([g]);
+      }
       draw();
     } catch (e) { console.error(e); } finally { asking = false; }
   }
   // Take files out of the results; a group needs a kept file and a copy.
   function drop(gone) {
-    const before = groups.length;
+    const before = groups.length; remember(gone);
     groups = groups.map(g => ({ ...g, files: g.files.filter(f => !gone.has(f.path)) })).filter(g => g.files.length > 1);
     // Never pick a new file to keep without the person seeing it.
     for (const g of groups) if (!g.files.some(f => f.path === keep.get(g.id))) { keep.set(g.id, g.files[0].path); on.delete(g.id); }
@@ -125,10 +143,11 @@ Screens.cleanup = (() => {
   const remove = btn('', guard(async () => {
     if (!open) { enter(); return; }
     const v = victims();
+    // Only these: more copies can land while the question is open.
+    const ok = new Set(v), act = pairs().reduce((m, p) => { if (ok.has(p.f)) { if (!m.has(p.g)) m.set(p.g, { kind: p.g.kind, keep: stamp(p.kept), extras: [] }); m.get(p.g).extras.push(stamp(p.f)); } return m; }, new Map());
     if (!await confirmBox('Move the marked files to the Recycle Bin?', `${plural(v.length, 'file')}, ${size(v.reduce((a, f) => a + f.size, 0))}. You can get them back from the Recycle Bin.`, 'Move to Recycle Bin', 'bad')) return;
-    const act = groups.filter(g => on.has(g.id)).map(g => ({ kind: g.kind, keep: stamp(g.files.find(f => f.path === keep.get(g.id))), extras: extras(g).filter(f => !stay.has(f.path)).map(stamp) })).filter(g => g.extras.length);
     show(null); await new Promise(r => setTimeout(r, 300));
-    const r = await track('Moving copies to the Recycle Bin', cb => OVM.job('folder.recycle_copies', { groups: act }, cb)).done, failed = new Set(r.failed.map(f => f.path));
+    const r = await track('Moving copies to the Recycle Bin', cb => OVM.job('folder.recycle_copies', { groups: [...act.values()] }, cb)).done, failed = new Set(r.failed.map(f => f.path));
     if (failed.size) toast(`${plural(failed.size, 'file')} could not be moved. ${r.failed[0].message}`, 'bad', 9000); else toast(`${plural(v.length, 'file')} moved to the Recycle Bin.`, 'ok');
     drop(new Set(v.map(f => f.path).filter(p => !failed.has(p)))); fresh();
   }), 'bad');
