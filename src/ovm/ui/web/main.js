@@ -20,7 +20,7 @@ Screens.multiplay = (() => {
   }
   return {
     init() {}, folder() {},
-    show() { const first = !frame; open(); if (first && !wait) wait = { type: 'play', folders: [State.workdir], paths: [] }; send({ type: 'visible', on: true }); frame.focus(); },
+    show() { open(); send({ type: 'visible', on: true }); frame.focus(); },
     hide() { send({ type: 'visible', on: false }); },
     play(what) { const m = { type: 'play', ...what }; if (ready) { go('multiplay'); send(m); } else { wait = m; go('multiplay'); } },
   };

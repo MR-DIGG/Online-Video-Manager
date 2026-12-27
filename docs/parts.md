@@ -174,7 +174,7 @@ menu, so in `embed` mode the page brings its own controls but no app title.
 Sent to the frame with `postMessage`: `{type: "play", folders: [..], paths: [..], mode?: "compare"}`
 when someone picks videos in the Folder or Clean up screen, and `{type: "visible", on: bool}`:
 stop playing when hidden. The frame sends `{type: "fullscreen", on: bool}` to get
-the whole window, and is sent the same with `on: false` when that ends. More walls: `shell.open_window("multiplay/index.html?...")`.
+the whole window, and is sent the same with `on: false` when that ends.
 
 ## Try it
 

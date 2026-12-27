@@ -1,20 +1,16 @@
 """Multiplay part: the functions behind player/web/index.html.
 
-Nothing is remembered between runs. The only files ever written are a
-recording (Record was pressed) and a playable copy (asked for by the user).
+Nothing is remembered between runs. The only file ever written is a playable
+copy of a video, when the user asks for one.
 """
 
-import base64
 import os
-import secrets
-import threading
 import time
 
 from ..core import UserError
 from ..core.media import VIDEO_EXTS, duration, header_duration
 from ..util import resource_path
 from .convert import playable_copy
-from .record import Recording
 
 
 def _videos_in(folder):
@@ -56,9 +52,6 @@ def find_videos(folders, paths):
 
 def register(app):
     app.server.static("multiplay", resource_path("player", "web"))
-    lock = threading.Lock()
-    recordings = {}                         # id -> Recording
-    handed = {}                             # key -> state for a wall that is opening
 
     @app.api("multiplay.open")
     def open_(folders=None, paths=None):
@@ -117,73 +110,3 @@ def register(app):
             raise UserError("That file is no longer there.", "missing", path)
         return app.jobs.start("multiplay.convert", f"Converting {os.path.basename(path)}",
                               lambda job: {"path": playable_copy(path, job)})
-
-    # ---------------------------------------------------------- more walls
-    @app.api("multiplay.hand_over")
-    def hand_over(state):
-        """Keep a wall's settings for the window that is about to open."""
-        key = secrets.token_urlsafe(6)
-        with lock:
-            handed[key] = state
-        return key
-
-    @app.api("multiplay.take")
-    def take(key):
-        with lock:
-            return handed.get(key)          # kept, so reloading that window works
-
-    # ----------------------------------------------------------- recording
-    def ask_where(win, name):
-        """The path chosen, None if cancelled. Without a window: Videos."""
-        folder = os.path.join(os.path.expanduser("~"), "Videos")
-        if not os.path.isdir(folder):
-            folder = os.path.expanduser("~")
-        if app.windows is None:
-            return os.path.join(folder, name)
-        import webview
-        kind = getattr(getattr(webview, "FileDialog", None), "SAVE", None)
-        kind = webview.SAVE_DIALOG if kind is None else kind
-        res = app.windows.get(win).create_file_dialog(kind, directory=folder, save_filename=name)
-        return (res[0] if isinstance(res, (list, tuple)) else res) if res else None
-
-    @app.api("multiplay.record_start")
-    def record_start(ext="webm", win=None):
-        """Asks where to save. → {id, path}, or null if cancelled."""
-        ext = "mp4" if ext == "mp4" else "webm"
-        path = ask_where(win, time.strftime("Multiplay %Y-%m-%d %H.%M.%S.") + ext)
-        if not path:
-            return None
-        rec = Recording(path, ext)
-        key = secrets.token_urlsafe(6)
-        with lock:
-            recordings[key] = rec
-        return {"id": key, "path": rec.target}
-
-    @app.api("multiplay.record_add")
-    def record_add(id, data):
-        with lock:
-            rec = recordings.get(id)
-        if rec is None:
-            raise UserError("The recording has already ended.", "no_recording")
-        rec.write(base64.b64decode(data))
-
-    @app.api("multiplay.record_stop")
-    def record_stop(id):
-        """Job → {path}, or null when nothing was recorded."""
-        with lock:
-            rec = recordings.pop(id, None)
-        if rec is None:
-            raise UserError("The recording has already ended.", "no_recording")
-
-        def work(job):
-            path = rec.finish()
-            return {"path": path} if path else None
-        return app.jobs.start("multiplay.record", "Saving the recording", work)
-
-    @app.on_close
-    def finish_recordings():                # quitting mid-recording keeps what there is
-        with lock:
-            left = list(recordings.values())
-            recordings.clear()
-        for rec in left:
-            rec.finish()
