@@ -59,7 +59,7 @@ Screens.cleanup = (() => {
   const review = h('div', { hidden: true, tabIndex: 0 }), stage = h('div.stage'), list = h('div'), rows = new Map(), results = h('div', {}, where, out);
   const play = btn('Pause', () => { const go = sides.some(v => v.paused); for (const v of sides) go ? v.play().catch(() => {}) : v.pause(); }, 'q s');
   const seek = h('input.grow', { type: 'range', min: 0, max: 1000, value: 0, 'aria-label': 'Position', oninput: () => { for (const v of sides) if (v.duration) v.currentTime = Math.min(v.duration - .1, longest() * seek.value / 1000); } });
-  const sound = h('select', { title: 'Sound', onchange: () => listen() }, ...[['', 'No sound'], ['0', 'Sound of the file to keep'], ['1', 'Sound of the marked file']].map(([v, t]) => h('option', { value: v }, t)));
+  const sound = h('select', { title: 'Sound', onchange: () => listen() }, ...[['', 'No sound'], ['0', 'Sound: left'], ['1', 'Sound: right']].map(([v, t]) => h('option', { value: v }, t)));
   const longest = () => Math.max(0, ...sides.map(v => v.duration || 0));
   const listen = () => { for (const v of sides) v.muted = sound.value === '' || v.dataset.side !== sound.value; };
   // Windows won't recycle a file that is still open for playing.
@@ -85,12 +85,12 @@ Screens.cleanup = (() => {
     release(); at = p ? p.f.path : null;
     if (!p) { stage.replaceChildren(); return; }
     const all = pairs(), n = all.findIndex(x => x.f.path === at), goes = !stay.has(at);
-    const card = (f, i, title, color, cls) => h('div.copy' + cls, {}, side(f, i), h('div.row', {}, h('b.' + color + '.grow', {}, title), news(f), btn('Show file', guard(() => OVM.call('shell.reveal', { path: f.path })), 'q s')),
-      h('div.cut', { title: f.path }, f.name), h('div.dim.small.cut', { title: f.folder }, [facts(f), f.folder].join(' · ')));
+    const card = (f, i, title, color, cls) => h('div.copy' + cls, {}, side(f, i), h('div.row', {}, h('b.' + color + '.grow.cut', {}, title), btn('Show file', guard(() => OVM.call('shell.reveal', { path: f.path })), 'q s')),
+      h('div.cut', { title: f.path }, news(f), f.landed && ' ', f.name), h('div.dim.small.cut', { title: f.folder }, [facts(f), f.folder].join(' · ')));
     stage.replaceChildren(h('div.row', {}, h('span.grow.cut', {}, `${n + 1} of ${all.length.toLocaleString()} `, h('span.dim', {}, p.g.why || '')),
       btn('▲', () => step(-1), 'q s', { title: 'Previous (arrow up)', disabled: !n }), btn('▼', () => step(1), 'q s', { title: 'Next (arrow down)', disabled: n === all.length - 1 })),
     h('div.pair', {}, card(p.kept, 0, 'Keep', 'green', '.keep'), goes ? card(p.f, 1, 'Marked for removal', 'red', '.goes') : card(p.f, 1, 'Stays too', 'green', '.keep')),
-    h('div.row.wrap', { style: 'margin-top:9px' }, play, seek, sound, btn(goes ? 'Keep both' : 'Mark it again', () => spare(p), 'q s', { title: 'Key: K' }), btn('Keep the other one', () => swap(p), 'q s', { title: 'Key: S' })));
+    h('div.row.wrap', { style: 'margin-top:9px' }, play, seek, sound, btn(goes ? 'Keep both' : 'Mark it again', () => spare(p), 'q s', { title: 'Key: K' }), btn('Keep the marked one', () => swap(p), 'q s', { title: 'Key: S' })));
     listen(); for (const v of sides) v.play().catch(() => {}); controls();
     for (const [k, el] of rows) el.classList.toggle('sel', k === at);
   }
@@ -144,7 +144,7 @@ Screens.cleanup = (() => {
   }
   const soon = () => { if (!timer && (groups.length || $('#navCopies').textContent)) timer = setTimeout(fresh, 700); };
   OVM.on('folder.changed', soon);
-  let news2 = null; OVM.on('folder.marked', () => { if (!news2) news2 = setTimeout(() => { news2 = null; marked(); }, 1500); });
+  let soonMarked = null; OVM.on('folder.marked', () => { if (!soonMarked) soonMarked = setTimeout(() => { soonMarked = null; marked(); }, 1500); });
   OVM.on('connected', () => marked());
 
   // ------------------------------------------------------------- the groups

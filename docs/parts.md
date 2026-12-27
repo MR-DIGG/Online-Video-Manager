@@ -138,7 +138,11 @@ or only `new` means sorted in. It is worked out each time and never saved.
 - `list(path, recursive=False)` → `{path, parent, dirs: [{name,path}], files: [File], counts, pattern: {template,next,pad} or null}`. Must be quick: leave `width`/`height` null if they'd cost time.
 - `details(paths)` → job; sends event `folder.details` `[{path,duration,width,height,codec}]` as it goes
 - Pictures at `thumb/?path=<path>` (jpeg, held in memory)
-- `scan(folders, recursive, deep=False)` (exact copies; `deep` also finds the same video in another quality, and broken files) → job `{groups: [{id, kind: "identical"|"same_video"|"maybe", why, files: [File], keep: path}], broken: [{path, why}], note: text or null}`
+- `scan(folders, recursive, deep=False, since=None)` (exact copies; `deep` also finds the same video in another quality, and broken files) → job `{groups: [{id, kind: "identical"|"same_video"|"maybe", why, files: [File], keep: path}], broken: [{path, why}], note: text or null, looked: n}`.
+  `since` looks only for copies of what came in lately: `"landed"` or a number of hours. The files of a group also have `landed`
+- `landed(path, same_as=None)`: Downloads calls it for each file it saved. `same_as` is an older file with the same bytes;
+  the new one stays in the folder and is marked for Clean up. Kept in memory only. Event `folder.marked`
+- `marked()` → groups of those marked downloads, as in `scan`. Recycling only ever happens from Clean up
 - `not_duplicates(paths)` (this session only), `recycle(paths)` → `{done, failed: [{path,message}]}`
 - `recycle_copies([{kind, keep, extras}])` (each `{path,size,mtime,key}`) → job, same result; refuses what changed since the scan.
   `changed_files(files)` → paths that are gone or different

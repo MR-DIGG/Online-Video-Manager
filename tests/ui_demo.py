@@ -157,15 +157,16 @@ def demo_folder(app):
     app.api("folder.list")(lambda path, recursive=False: {"path": path, "parent": "/", "dirs": [{"name": "Clips", "path": path}], "files": files})
 
     @app.api("folder.scan")
-    def scan(folders, recursive=True, deep=False):
+    def scan(folders, recursive=True, deep=False, since=None):
         def work(job):
             for i in range(10):
                 job.progress(i * 10, f"Checking {i * 6} of 60")
                 time.sleep(0.05)
             return {"groups": [{"id": "a", "kind": "identical", "why": "Every byte matches", "files": files[0:4:3], "keep": files[0]["path"]},
                                {"id": "b", "kind": "same_video", "why": "Same length and picture", "files": files[4:7], "keep": files[4]["path"]}],
-                    "broken": [{"path": "/v/half.mp4", "why": "Unfinished download"}], "note": None}
+                    "broken": [{"path": "/v/half.mp4", "why": "Unfinished download"}], "note": None, "looked": 60}
         return app.jobs.start("folder.scan", "Looking", work)
+    app.api("folder.marked")(lambda: [])
     app.api("folder.not_duplicates")(lambda paths: None)
 
     app.api("folder.changed_files")(lambda files: [f["path"] for f in files if f["path"] not in [x["path"] for x in demo_files()]])
