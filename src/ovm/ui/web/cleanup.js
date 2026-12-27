@@ -28,7 +28,7 @@ Screens.cleanup = (() => {
   // What was decided by hand, by the file's key: that survives a rename and a new search.
   const chosen = new Map();
   function remember(only) {
-    for (const g of groups) for (const f of g.files) if (!only || only.has(f.path)) {
+    for (const g of groups) if (!only || g.files.some(f => only.has(f.path))) for (const f of g.files) {
       const k = keep.get(g.id) === f.path;
       if (k && f.path !== g.keep) chosen.set(f.key, 'keep'); else if (!k && stay.has(f.path)) chosen.set(f.key, 'stay'); else chosen.delete(f.key);
     }
