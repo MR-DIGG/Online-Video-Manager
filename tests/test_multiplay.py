@@ -1,4 +1,3 @@
-import base64
 import json
 import os
 import shutil
@@ -73,7 +72,7 @@ def test_open_serves_the_page_and_the_videos(app, tmp_path):
     assert [f["name"] for f in got["files"]] == ["a b.mp4"]
     assert urllib.request.urlopen(app.server.url + got["files"][0]["url"]).read() == b"0123456789"
     page = urllib.request.urlopen(app.server.url + "multiplay/index.html").read().decode()
-    for name in ("wall.js", "panel.js", "record.js", "layout.js", "beat.js", "wall.css"):
+    for name in ("wall.js", "panel.js", "echo.js", "saver.js", "setups.js", "layout.js", "beat.js", "wall.css"):
         assert name in page
         assert urllib.request.urlopen(app.server.url + "multiplay/" + name).status == 200
     assert call(app, "open", folders=[str(tmp_path / "gone")])["error"]["code"] == "no_folder"
@@ -109,23 +108,6 @@ def test_playable_copy_leaves_the_original_alone(app, tmp_path):
     job = finish(app, call(app, "convert", path=broken))
     assert job.state == "failed" and job.error["code"] == "convert_failed"
     assert not [n for n in os.listdir(tmp_path) if n.endswith(".part")]
-
-
-def test_recording_is_written_only_while_recording(app, tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    (tmp_path / "Videos").mkdir()
-    rec = call(app, "record_start", ext="webm")["result"]
-    for piece in (b"abc", b"def"):
-        assert call(app, "record_add", id=rec["id"], data=base64.b64encode(piece).decode())["ok"]
-    job = finish(app, call(app, "record_stop", id=rec["id"]))
-    assert open(job.result["path"], "rb").read() == b"abcdef"
-    assert len(os.listdir(tmp_path / "Videos")) == 1
-    assert call(app, "record_add", id=rec["id"], data="")["error"]["code"] == "no_recording"
-
-    empty = call(app, "record_start", ext="mp4")["result"]
-    assert finish(app, call(app, "record_stop", id=empty["id"])).result is None
-    assert len(os.listdir(tmp_path / "Videos")) == 1
 
 
 @needs_node
@@ -167,3 +149,22 @@ def test_beats_are_found():
       console.log(JSON.stringify({ bpm: r.bpm, n: r.beats.length, worst: Math.max(...off.slice(1, -1)), silent: B.detect(new Float32Array(sr * 10), sr).beats.length }));""")
     assert got["bpm"] == pytest.approx(110, abs=1.5)
     assert 50 <= got["n"] <= 57 and got["worst"] < 0.04 and got["silent"] == 0
+
+
+@needs_node
+def test_compare_shows_copies_as_large_as_possible():
+    assert node("""
+      const { bestGrid } = require('./layout.js');
+      console.log(JSON.stringify([bestGrid(2, 1.4, 16 / 9), bestGrid(2, 16 / 9, 9 / 16), bestGrid(4, 16 / 9, 16 / 9)]));""") == [
+        {"rows": 2, "cols": 1}, {"rows": 1, "cols": 2}, {"rows": 2, "cols": 2}]
+
+
+@needs_node
+def test_quick_setups_only_use_settings_that_exist():
+    got = node("""
+      const fs = require('fs'), wall = fs.readFileSync('wall.js', 'utf8');
+      const S = eval('(' + wall.match(/const defaults = \\(\\) => \\((\\{[\\s\\S]*?\\n  \\})\\);/)[1] + ')');
+      const SETUPS = eval(fs.readFileSync('setups.js', 'utf8') + ';SETUPS'), all = SETUPS.flatMap(g => g[1]);
+      console.log(JSON.stringify({ n: all.length, names: new Set(all.map(a => a[0])).size,
+        odd: all.flatMap(a => Object.keys(a[2]).filter(k => !(k in S))) }));""")
+    assert got == {"n": 14, "names": 14, "odd": []}

@@ -53,8 +53,20 @@ def make_videos(folder):
 
 def use(p, folder, data, out, pid):
     browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{PORT}")
-    pages = browser.contexts[0].pages
-    page = next(x for x in pages if "/ui/" in x.url)
+    context = browser.contexts[0]
+
+    def opened():                       # right after connecting, it can still say about:blank
+        return next((x for x in context.pages if "/ui/" in x.url), None)
+
+    def news(seconds):
+        if context.pages:
+            context.pages[0].wait_for_timeout(seconds * 1000)
+        else:
+            context.wait_for_event("page", timeout=20000)
+
+    page = globals()["wait"](opened, pause=news)
+    if not page:
+        sys.exit(f"the main page never showed up: {[x.url for x in context.pages]}")
     page.set_default_timeout(20000)
 
     def wait(test, seconds=20):         # news about windows only arrives this way
@@ -106,7 +118,10 @@ def use(p, folder, data, out, pid):
     def walls():
         page.click("nav >> text=Multiplay")
         wall = wait(lambda: next((f for f in page.frames if "/multiplay/" in f.url), None))
-        wall.wait_for_selector("#start")
+        wall.wait_for_selector("#noticeGo")
+        page.wait_for_timeout(1500)
+        check("the wall waits for Start", wall.evaluate(PLAYING) == 0)
+        wall.click("#noticeGo")
         n = wait(lambda: wall.evaluate(PLAYING) > 2 and wall.evaluate(PLAYING))
         check("collage plays", bool(n), f"{n} playing")
         shot("multiplay")
@@ -118,9 +133,11 @@ def use(p, folder, data, out, pid):
         began = time.time()
         call("shell.info")
         check("the app answers while videos play", time.time() - began < 2, f"{time.time() - began:.2f} s")
-        print("     recording formats:", wall.evaluate(
-            "() => ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/webm;codecs=vp9,opus']"
-            ".filter(t => MediaRecorder.isTypeSupported(t))"), flush=True)
+        wall.click("#start")
+        check("a hidden pause covers the wall", wall.locator("#saver").is_visible() and wall.evaluate(PLAYING) == 0)
+        shot("hidden-pause")
+        wall.press("body", " ")
+        check("space plays on", bool(wait(lambda: wall.evaluate(PLAYING) >= 4 and not wall.locator("#saver").is_visible())))
 
         full = "() => innerWidth === screen.width && innerHeight === screen.height"
         before = page.evaluate("() => [innerWidth, innerHeight]")
@@ -133,19 +150,6 @@ def use(p, folder, data, out, pid):
         check("escape goes back", bool(wait(lambda: page.locator("nav").is_visible()
               and page.evaluate("() => [innerWidth, innerHeight]") == before, 6)),
               str(page.evaluate("() => [innerWidth, innerHeight]")))
-
-        wall.click("#screens")
-        wall.click("#menu >> text=Open a wall on screen 1")
-        extra = wait(lambda: next((x for x in browser.contexts[0].pages if "hand=" in x.url), None))
-        check("another wall opens", bool(extra))
-        if extra:
-            n = wait(lambda: extra.evaluate(PLAYING) > 1 and extra.evaluate(PLAYING))
-            check("the other wall plays", bool(n), f"{n} playing")
-            try:
-                extra.keyboard.press("Escape")
-            except Exception:           # it closed before the key came up again
-                pass
-            check("escape closes it", bool(wait(lambda: extra.is_closed(), 8)))
 
     def downloading():
         page.click("nav >> text=Download")

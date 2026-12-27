@@ -1,34 +1,35 @@
 // The wall itself: picks videos, plays them in tiles and runs the ten modes.
 // Knows nothing about the panel; panel.js changes `Wall.S` and calls in here,
-// and listens with Wall.on(...). Nothing is saved: a reload forgets everything.
+// and listens with Wall.on(...). Nothing is saved: every new wall starts from
+// defaults().
 const Wall = (() => {
-  const { grid, mosaic, spotlight, moveEdge, echoOrder } = Layout;
+  const { grid, mosaic, spotlight, moveEdge, bestGrid } = Layout;
   const stage = document.getElementById('stage');
   const MAX_TILES = 40;                    // more decoders than this and most PCs stutter
 
   // ---------- settings ----------
   // Lengths are in seconds; 0 means "full length" / "no limit".
-  const S = {
+  const defaults = () => ({
     mode: 'collage',
-    dur: { collage: 5, columns: 0, grid: 10, mosaic: 10, spotlight: 15, one: 0, echo: 0 },
-    wallLen: 0, again: false,
-    sync: false, speed: 1, order: 'random', noRepeat: true, startAt: 'random',
+    dur: { collage: 5, columns: 0, grid: 10, mosaic: 10, spotlight: 15, one: 0, echo: 20 },
+    wallLen: 0, again: false, hidePause: true,
+    sync: false, speed: 1, order: 'random', noRepeat: false, startAt: 'random',
     trans: 'fade', transLen: 0.6, gap: 6, round: 0, titles: 'off', color: 'none', fit: 'cover',
     audio: 'none', vol: 0.8,
     cov: 0.6, size: 0.3, sizeBy: 'area', vari: 0.5,
     cols: 3, gRows: 2, gCols: 3, mTiles: 8, small: 6, side: 'left',
     lanes: 3, driftSpeed: 60, driftDir: 'alternate',
-    eRows: 3, eCols: 3, delay: 0.4, spread: 'across',
-    bTiles: 6, every: 1, beatAll: false, bpm: 120, pulse: true,
-    picks: [], view: 'side',
+    echo: 'tunnel', echoes: 8, delay: 0.15,
+    bTiles: 6, every: 1, beatAll: false, bpm: 120, pulse: true, metronome: false,
+    picks: [], view: 'slider',
     minLen: 0, maxLen: 0, shape: 'any', evenFolders: false,
-    director: 0,
-  };
+  });
+  const S = defaults();
   const COLORS = {
     none: 'none', bw: 'grayscale(1)', sepia: 'sepia(.9)',
     warm: 'sepia(.35) saturate(1.35) hue-rotate(-8deg)', cool: 'saturate(.9) hue-rotate(18deg) brightness(1.02)',
     vivid: 'saturate(1.8) contrast(1.1)', faded: 'saturate(.55) contrast(.85) brightness(1.1)',
-    contrast: 'grayscale(1) contrast(1.6)', dim: 'brightness(.55)',
+    contrast: 'grayscale(1) contrast(1.6)', silent: 'grayscale(1) sepia(.35) contrast(1.25) brightness(1.05)', dim: 'brightness(.55)',
   };
 
   // ---------- events ----------
@@ -42,12 +43,12 @@ const Wall = (() => {
   let tiles = [];
   let running = false, paused = false, ended = false, shown = true;
   let seed = Math.floor(Math.random() * 1e9);
-  let elapsed = 0, directed = 0;
+  let elapsed = 0;
   let newest = null, picked = null, zoomed = null;
   let bigTile = null;
-  let driftLanes = [], echoFile = null, echoJob = null;
+  let driftLanes = [];
   let history = [], histAt = -1;
-  let compareAt = { z: 1, x: 0.5, y: 0.5, wipe: 0.5 };
+  const compareAt = { z: 1, x: 0.5, y: 0.5, wipe: 0.5, front: 0 };
   const only = new Set();                   // chosen videos (paths); empty = all
   const hidden = new Set(), bad = new Set(), played = new Set();
 
@@ -66,10 +67,10 @@ const Wall = (() => {
     for (const t of [...timers]) if (t.at <= clock && timers.delete(t)) t.fn();
     if (S.mode === 'drift') moveDrift(dt);
     if (S.mode === 'beat') watchBeat();
-    keepInStep();
+    if (S.mode === 'echo') drawEcho();
+    if (S.mode === 'compare') keepInStep();
     elapsed += dt;
-    if (elapsed >= wallLimit()) return finish();
-    if (S.director) { directed += dt; if (directed >= S.director * 60) direct(); }
+    if (elapsed >= wallLimit()) finish();
   }
   (function frame() { tick(); requestAnimationFrame(frame); })();
   setInterval(() => { if (performance.now() - lastReal > 400) tick(); }, 250);   // window covered up
@@ -134,7 +135,7 @@ const Wall = (() => {
   }
   function startOf(d) {                    // where in the video a clip begins
     const len = durOf() * S.speed, room = Math.max(0, d - len - 0.1);
-    if (usesClipLength(S.mode) && !len && S.mode !== 'echo') return 0;
+    if (usesClipLength(S.mode) && !len) return 0;
     switch (S.startAt) {
       case 'beginning': return 0;
       case 'intro': return Math.min(room, d * 0.1);
@@ -223,7 +224,7 @@ const Wall = (() => {
   const W = () => stage.clientWidth, H = () => stage.clientHeight;
   function pixels(b) {
     if (b.free) return { x: b.x * W(), y: b.y * H(), w: b.w * W(), h: b.w * W() / b.ar };
-    const g = S.gap, w = W() - g, h = H() - g;
+    const g = S.mode === 'echo' ? 0 : S.mode === 'compare' ? 6 * (S.view === 'side') : S.gap, w = W() - g, h = H() - g;
     return { x: g + b.x * w, y: g + b.y * h, w: Math.max(4, b.w * w - g), h: Math.max(4, b.h * h - g) };
   }
   function place(t) {
@@ -253,7 +254,8 @@ const Wall = (() => {
       if (!pool().length) say('empty');
     });
   }
-  const frozen = t => t.pinned || t === zoomed;
+  // Pinning keeps the video, except in Collage: there it keeps only the place.
+  const frozen = t => t === zoomed || (t.pinned && S.mode !== 'collage');
 
   // Show the prepared clip now, or as soon as it is ready.
   function change(t) {
@@ -263,7 +265,7 @@ const Wall = (() => {
     const old = t.cur, c = t.cur = t.next;
     t.next = null; t.since = clock; newest = t;
     c.video.loop = frozen(t) || !wholeClips() || !usesClipLength(S.mode);
-    if (S.mode === 'collage' && !t.moved) moveCollage(t, old);
+    if (S.mode === 'collage' && !t.pinned) moveCollage(t, old);
     else {
       t.el.insertBefore(c.video, t.el.querySelector('.title'));
       swapLook(t, old, c);
@@ -279,7 +281,7 @@ const Wall = (() => {
     cancel(t.due); cancel(t.fetch);
     t.due = t.fetch = null;
     const len = durOf();
-    if (!usesClipLength(S.mode) || S.mode === 'echo' || frozen(t)) return;
+    if (!usesClipLength(S.mode) || frozen(t)) return;
     if (!len) {                             // whole videos: watch for the end
       const v = t.cur && t.cur.video;
       if (v && !v.watched) {
@@ -306,6 +308,7 @@ const Wall = (() => {
   function swapLook(t, old, c) {
     let ms = S.transLen * 1000;
     if (S.mode === 'beat') ms = Math.min(ms, 180);
+    if (S.mode === 'echo') ms = 0;           // the change travels through the echoes instead
     const kind = old ? S.trans : S.trans === 'cut' ? 'cut' : 'fade';
     const drop = () => { if (old) old.kill(); };
     if (old) old.video.muted = true;
@@ -460,119 +463,112 @@ const Wall = (() => {
   }
 
   // ---------- echo ----------
-  function echoShow(file) {
-    if (echoJob) echoJob.cancelled = true;
-    file = file || pick(0);
-    if (!file) { say('empty'); return; }
-    const job = echoJob = { cancelled: false }, order = echoOrder(S.eRows, S.eCols, S.spread), last = Math.max(...order);
-    let base = null, waiting = tiles.length;
-    const failed = () => {
-      if (job.cancelled) return;
-      job.cancelled = true; tiles.forEach(t => { if (t.next) { t.next.kill(); t.next = null; } });
-      later(0.1, () => echoShow());
-    };
-    tiles.forEach((t, i) => {
-      t.behind = order[i];
-      if (t.next) { t.next.kill(); t.next = null; }
-      t.next = clip(file, d => {
-        if (base === null) base = startOf(d);
-        return d ? (base + (last - order[i]) * S.delay * S.speed) % d : 0;
-      }, () => {
-        if (job.cancelled || --waiting) return;
-        echoFile = file;
-        tiles.forEach(change);
-        cancel(echoTimer);
-        const len = durOf() || (file.d || 30) / S.speed;
-        echoTimer = later(len, () => tiles.some(frozen) ? echoTimer = later(1, () => {}) : echoShow());
-      }, failed);
-    });
-  }
-  let echoTimer = null;
-
-  // ---------- keeping videos in step (Echo and Compare) ----------
-  let stepAt = 0;
-  function keepInStep() {
-    if ((S.mode !== 'echo' && S.mode !== 'compare') || clock - stepAt < 0.25) return;
-    stepAt = clock;
-    const lead = S.mode === 'echo' ? tiles.find(t => t.behind === 0) : longest();
-    if (!lead || !lead.cur || lead.cur.video.seeking) return;
-    const m = lead.cur.video, now = m.currentTime;
-    for (const t of tiles) {
-      if (t === lead || !t.cur) continue;
-      const v = t.cur.video, d = v.duration;
-      if (v.seeking || !isFinite(d)) continue;
-      let want = now;
-      if (S.mode === 'echo') want = (((now - t.behind * S.delay * S.speed) % d) + d) % d;
-      else if (now >= d - 0.05) { if (!v.paused) v.pause(); continue; }          // the shorter copy waits at its end
-      let off = want - v.currentTime;
-      if (S.mode === 'echo') { if (off > d / 2) off -= d; if (off < -d / 2) off += d; }
-      if (v.paused && S.mode === 'compare') play(t.cur);
-      if (Math.abs(off) > 0.6) { v.currentTime = want; v.playbackRate = S.speed; }
-      else v.playbackRate = Math.abs(off) < 0.015 ? S.speed : S.speed * (1 + Math.max(-0.15, Math.min(0.15, off)));
+  // One tile: its video plays underneath, and this canvas on top shows it.
+  let echoCanvas = null;
+  function drawEcho() {
+    const t = tiles[0];
+    if (!t || !t.cur) return;
+    if (!echoCanvas || echoCanvas.parentNode !== t.el) {
+      echoCanvas = document.createElement('canvas');
+      t.el.insertBefore(echoCanvas, t.el.querySelector('.title'));
+      Echo.reset();
     }
-    if (S.mode === 'compare') say('position', { now, length: m.duration });
+    const k = Math.min(devicePixelRatio || 1, 1920 / t.el.clientWidth), w = Math.round(t.el.clientWidth * k), h = Math.round(t.el.clientHeight * k);
+    if (!w || !h) return;
+    if (echoCanvas.width !== w || echoCanvas.height !== h) { echoCanvas.width = w; echoCanvas.height = h; }
+    Echo.draw(echoCanvas, t.cur.video, clock, { style: S.echo, count: S.echoes, delay: S.delay, whole: S.fit === 'contain' });
   }
 
   // ---------- compare ----------
+  // Two to four copies held at the same moment. `t.nudge` shifts one copy, for
+  // when it starts a little earlier or later than the others.
   const longest = () => tiles.filter(t => t.cur).sort((a, b) => (b.cur.video.duration || 0) - (a.cur.video.duration || 0))[0];
+  let stepAt = 0;
+  function keepInStep() {
+    if (clock - stepAt < 0.2) return;
+    stepAt = clock;
+    const lead = longest();
+    if (!lead || lead.cur.video.seeking) return;
+    const m = lead.cur.video, now = m.currentTime - lead.nudge;
+    for (const t of tiles) {
+      if (t === lead || !t.cur) continue;
+      const v = t.cur.video, want = now + t.nudge, end = v.duration;
+      if (v.seeking || !isFinite(end)) continue;
+      if (want < 0 || want >= end - 0.05) { if (!v.paused) v.pause(); continue; }   // waits for the longer copy
+      const off = want - v.currentTime;
+      if (v.paused) play(t.cur);
+      if (Math.abs(off) > 0.5) { v.currentTime = want; v.playbackRate = S.speed; }
+      else v.playbackRate = Math.abs(off) < 0.012 ? S.speed : S.speed * (1 + Math.max(-0.15, Math.min(0.15, off * 1.5)));
+    }
+    say('position', { now, length: m.duration });
+  }
   function buildCompare() {
-    let list = S.picks.map(p => files.find(f => f.path === p)).filter(Boolean);
-    if (list.length < 2) list = [...list, ...files.filter(f => !list.includes(f) && !bad.has(f) && !hidden.has(f))].slice(0, 2);
-    list = list.slice(0, 4);
+    const list = S.picks.map(p => files.find(f => f.path === p)).filter(Boolean).slice(0, 4);
     S.picks = list.map(f => f.path);
-    const wipe = S.view === 'wipe' && list.length === 2;
-    const portrait = list.length && list.every(f => (aspectOf(f) || 2) < 1);
-    const boxes = wipe ? [0, 1].map(() => ({ x: 0, y: 0, w: 1, h: 1 }))
-      : grid(list.length === 4 && !portrait ? 2 : 1, list.length === 4 && !portrait ? 2 : Math.max(1, list.length));
+    Object.assign(compareAt, { z: 1, x: 0.5, y: 0.5, wipe: 0.5, front: 0 });
+    if (list.length < 2) { say('compare'); say('empty'); return; }
+    if (S.view === 'slider' && list.length > 2) S.view = 'side';
     let left = list.length;
     list.forEach((f, i) => {
-      const t = newTile(boxes[i]);
-      t.el.classList.add('cmp');
-      t.waiting = false;
+      const t = newTile({ x: 0, y: 0, w: 1, h: 1 });
+      t.nudge = 0; t.file = f; t.letter = 'ABCD'[i];
       const go = () => {
         if (--left) return;
-        const ready = tiles.filter(x => x.next && x.next.ready);
-        ready.forEach(change);
+        tiles.filter(x => x.next && x.next.ready).forEach(change);
         const m = longest();
-        if (m) m.cur.video.addEventListener('ended', () => seek(0));
+        if (m) m.cur.video.addEventListener('ended', () => { if (live()) seek(0); });
         tiles.forEach(x => { if (x.cur) x.cur.video.loop = false; });
-        zoomCompare();
+        arrangeCompare();
       };
-      t.next = clip(f, 0, go, () => { t.next = null; t.el.querySelector('.title').textContent = f.name + ' can’t be played'; t.el.classList.add('titled'); go(); });
+      t.next = clip(f, 0, go, () => { t.next = null; t.failed = true; go(); });
     });
+    arrangeCompare();
+  }
+  function arrangeCompare() {
+    if (S.mode !== 'compare' || !tiles.length) return;
+    const side = S.view === 'side', shape = tiles.map(t => aspectOf(t.file)).filter(Boolean);
+    const { rows, cols } = bestGrid(tiles.length, W() / H(), shape.length ? shape.reduce((a, b) => a + b) / shape.length : 16 / 9);
+    grid(rows, cols).slice(0, tiles.length).forEach((b, i) => { tiles[i].box = side ? b : { x: 0, y: 0, w: 1, h: 1 }; place(tiles[i]); showTitle(tiles[i]); });
     zoomCompare();
-    if (!list.length) say('empty');
-    say('compare');
   }
   function seek(sec) {
     tiles.forEach(t => {
       if (!t.cur) return;
       const v = t.cur.video;
-      v.currentTime = Math.min(sec, Math.max(0, (v.duration || 0) - 0.05));
+      v.currentTime = Math.max(0, Math.min(sec + t.nudge, (v.duration || 0) - 0.05));
       play(t.cur);
     });
     const m = longest();
     if (m) say('position', { now: sec, length: m.cur.video.duration });
   }
+  function nudge(t, by) {
+    t.nudge = Math.round((t.nudge + by) * 100) / 100;
+    const lead = longest();
+    if (t === lead) tiles.forEach(x => { if (x !== t && x.cur) x.cur.video.currentTime = Math.max(0, lead.cur.video.currentTime - lead.nudge + x.nudge); });
+    else if (t.cur && lead) t.cur.video.currentTime = Math.max(0, lead.cur.video.currentTime - lead.nudge + t.nudge);
+    say('compare');
+  }
   function zoomCompare(c) {
     Object.assign(compareAt, c);
-    const { z, x, y, wipe } = compareAt;
+    const { z, x, y, wipe, front } = compareAt;
     tiles.forEach((t, i) => {
       const v = (t.cur || {}).video;
       if (v) { v.style.transformOrigin = '0 0'; v.style.transform = z > 1 ? `scale(${z}) translate(${-x * 100 * (1 - 1 / z)}%, ${-y * 100 * (1 - 1 / z)}%)` : ''; }
-      const cut = S.mode === 'compare' && S.view === 'wipe' && tiles.length === 2 && i === 1;
-      t.cut = cut ? wipe : 0;
-      t.el.style.clipPath = cut ? `inset(0 0 0 ${wipe * 100}%)` : '';
-      t.el.style.zIndex = cut ? 2 : '';
+      t.el.style.clipPath = S.view === 'slider' && i === 1 ? `inset(0 0 0 ${wipe * 100}%)` : '';
+      t.el.style.visibility = S.view === 'flip' && i !== front ? 'hidden' : '';
+      t.el.style.zIndex = S.view === 'slider' && i === 1 ? 2 : '';
+      t.el.classList.toggle('right', S.view === 'slider' && i === 1);
     });
     say('compare');
   }
+  const flip = () => { if (tiles.length) zoomCompare({ front: (compareAt.front + 1) % tiles.length }); };
 
   // ---------- beat ----------
   const music = new Audio();
   music.loop = true;
   let beats = [], beatAt = 0, lastMusic = 0, nextBeat = 0, beatCount = 0;
   function watchBeat() {
+    if (S.metronome) clicks();
     if (music.src && beats.length) {
       const now = music.currentTime;
       if (now < lastMusic - 0.5 || now > lastMusic + 1.5) beatAt = beats.findIndex(b => b > now);   // looped or jumped
@@ -585,6 +581,30 @@ const Wall = (() => {
       nextBeat = Math.max(nextBeat, clock - 0.1) + 60 / S.bpm;
       onBeat();
     }
+  }
+  // Metronome: clicks are booked slightly ahead on the sound card's own clock,
+  // so they stay even when the picture is busy. Every fourth is higher.
+  let sounder = null, booked = -1;
+  function clicks() {
+    let wait, id, n;
+    if (music.src && beats.length) {
+      const now = music.currentTime;
+      n = beats.findIndex(b => b > now + 0.005);
+      if (n < 0 || music.paused) return;
+      wait = beats[n] - now; id = beats[n];
+    } else { wait = nextBeat - clock; id = nextBeat; n = beatCount; }
+    if (wait > 0.12 || Math.abs(id - booked) < 0.05) return;
+    booked = id;
+    if (!sounder) sounder = new AudioContext();
+    sounder.resume();
+    const at = sounder.currentTime + Math.max(0, wait), o = sounder.createOscillator(), g = sounder.createGain();
+    o.frequency.value = n % 4 ? 1000 : 1500;
+    g.gain.setValueAtTime(0.0001, at);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, S.vol * 0.6), at + 0.002);
+    g.gain.exponentialRampToValueAtTime(0.0001, at + 0.06);
+    o.connect(g).connect(sounder.destination);
+    o.start(at); o.stop(at + 0.07);
+    say('click');
   }
   function onBeat() {
     say('beat');
@@ -634,14 +654,14 @@ const Wall = (() => {
       case 'mosaic': return mosaic(S.mTiles, a, seed);
       case 'spotlight': return spotlight(S.small, S.side);
       case 'one': return grid(1, 1);
-      case 'echo': return grid(S.eRows, S.eCols);
+      case 'echo': return grid(1, 1);
       case 'beat': return mosaic(S.bTiles, a, seed);
       default: return [];
     }
   }
   function clearTimers() {
-    [spotTimer, spotFetch, groupTimer, groupFetch, echoTimer].forEach(cancel);
-    if (echoJob) echoJob.cancelled = true;
+    booked = -1;
+    [spotTimer, spotFetch, groupTimer, groupFetch].forEach(cancel);
   }
   let builtMode = null;
   // Fresh clips everywhere. Pinned tiles stay as they are if the mode does.
@@ -649,7 +669,7 @@ const Wall = (() => {
     ended = false; running = true;
     clearTimers();
     if (zoomed) enlarge(null);
-    const keep = builtMode === S.mode && !['drift', 'echo', 'compare'].includes(S.mode) ? tiles.filter(t => t.pinned && t.cur) : [];
+    const keep = builtMode === S.mode && !['drift', 'compare'].includes(S.mode) ? tiles.filter(t => t.pinned && t.cur) : [];
     tiles.slice().forEach(t => { if (!keep.includes(t)) dropTile(t); });
     [...stage.querySelectorAll('.ghost')].forEach(g => { g.querySelectorAll('video').forEach(v => { v.removeAttribute('src'); v.load(); }); g.remove(); });
     builtMode = S.mode;
@@ -674,8 +694,7 @@ const Wall = (() => {
       });
       old.forEach(t => { const spare = tiles.find(x => !x.pinned); if (spare) { t.box = spare.box; dropTile(spare); tiles.push(t); place(t); } else dropTile(t); });
       if (S.mode === 'spotlight') { bigTile = tiles.reduce((a, t) => t.box.w * t.box.h > a.box.w * a.box.h ? t : a); markBig(); }
-      if (S.mode === 'echo') echoShow();
-      else tiles.forEach((t, i) => { if (!t.cur) { t.first = i; change(t); } });
+      tiles.forEach((t, i) => { if (!t.cur) { t.first = i; change(t); } });
     }
     if (S.mode === 'beat') { nextBeat = clock + 60 / S.bpm; beatCount = 0; tiles.forEach(t => later(1, () => prepare(t))); }
     if (S.mode === 'spotlight') spotSchedule();
@@ -693,7 +712,8 @@ const Wall = (() => {
   // The layout changed but the clips can stay.
   function relayout() {
     if (!running || ended) return;
-    if (['collage', 'drift', 'compare', 'echo'].includes(S.mode)) return rebuild();
+    if (S.mode === 'compare') return arrangeCompare();
+    if (['collage', 'drift'].includes(S.mode)) return rebuild();
     if (zoomed) enlarge(null);
     const boxes = boxesFor();
     if (S.mode === 'spotlight' && bigTile) tiles = [bigTile, ...tiles.filter(t => t !== bigTile)];
@@ -704,12 +724,12 @@ const Wall = (() => {
   }
   function setMode(m) {
     if (S.mode === m && running && !ended) return;
-    S.mode = m; elapsed = 0; directed = 0;
+    S.mode = m; elapsed = 0;
     if (m === 'one') { history = []; histAt = -1; }
     if (running) rebuild();
     say('settings');
   }
-  function start() { elapsed = 0; directed = 0; paused = false; rebuild(); resumeAll(); }
+  function start() { elapsed = 0; paused = false; rebuild(); resumeAll(); }
   function reshuffle() { seed = Math.floor(Math.random() * 1e9); start(); }
   function stop() {
     running = false; ended = false; clearTimers(); timers.clear();
@@ -727,7 +747,7 @@ const Wall = (() => {
   function fullLength() { return pool().reduce((m, f) => Math.max(m, f.d || 0), 0); }
   function wallLimit() {
     if (S.wallLen) return S.wallLen;
-    if (S.mode !== 'collage' || S.director) return Infinity;
+    if (S.mode !== 'collage') return Infinity;
     return files.every(f => f.d !== undefined) ? fullLength() || Infinity : Infinity;
   }
 
@@ -753,14 +773,11 @@ const Wall = (() => {
   // ---------- things you do to one tile ----------
   function pin(t) {
     t.pinned = !t.pinned;
-    if (S.mode === 'echo') tiles.forEach(x => { x.pinned = t.pinned; });
-    if (t.cur) t.cur.video.loop = t.pinned || !wholeClips() || !usesClipLength(S.mode);
-    if (t.pinned) { cancel(t.due); cancel(t.fetch); } else if (S.mode === 'echo') { cancel(echoTimer); echoTimer = later(durOf() || 10, () => echoShow()); }
-    else schedule(t);
+    if (t.cur) t.cur.video.loop = frozen(t) || !wholeClips() || !usesClipLength(S.mode);
+    if (S.mode !== 'collage') { if (t.pinned) { cancel(t.due); cancel(t.fetch); } else schedule(t); }
     say('tile', t);
   }
   function skip(t) {
-    if (S.mode === 'echo') return echoShow();
     if (S.mode === 'drift') { t.waiting = true; if (!t.next) { const f = pick(0); if (f) prepareDrift(t, f); } return; }
     if (S.mode === 'one') return step(1);
     change(t);
@@ -773,8 +790,7 @@ const Wall = (() => {
     const same = tiles.filter(x => x.cur && x.cur.file === t.cur.file);
     tiles.forEach(x => { if (x.next && hidden.has(x.next.file)) { x.next.kill(); x.next = null; } x.waiting = false; });
     if (t === zoomed) enlarge(null);
-    if (S.mode === 'echo') echoShow();
-    else same.forEach(x => { x.pinned = false; skip(x); });
+    same.forEach(x => { if (S.mode !== 'collage') x.pinned = false; skip(x); say('tile', x); });
     say('problems');
   }
   function setOnly(paths) { only.clear(); paths.forEach(p => only.add(p)); }
@@ -785,7 +801,7 @@ const Wall = (() => {
     if (was && !was.gone) {
       was.el.classList.remove('zoomed');
       if (was.box) place(was); else was.el.style.removeProperty('width');
-      if (was.cur) { was.cur.video.style.objectFit = fitNow(); was.cur.video.loop = was.pinned || !wholeClips() || !usesClipLength(S.mode); }
+      if (was.cur) { was.cur.video.style.objectFit = fitNow(); was.cur.video.loop = frozen(was) || !wholeClips() || !usesClipLength(S.mode); }
       schedule(was);
     }
     if (zoomed) {
@@ -825,7 +841,7 @@ const Wall = (() => {
     if (!t.cur || S.audio === 'none' || S.audio === 'music' || (S.mode === 'beat' && music.src)) return false;
     if (zoomed) return t === zoomed;
     if (S.audio === 'all') return true;
-    if (S.mode === 'echo') return S.audio === 'picked' && picked ? t === picked : t.behind === 0;
+    if (S.mode === 'compare') return picked && tiles.includes(picked) ? t === picked : t === tiles[0];
     if (S.audio === 'newest') return t === newest;
     if (S.audio === 'picked') return t === picked;
     if (S.mode === 'spotlight') return t === bigTile;
@@ -853,14 +869,9 @@ const Wall = (() => {
     cancel(t.titleOff);
     if (!t.cur) return;
     const f = t.cur.file;
-    el.textContent = S.mode === 'compare' ? describe(f) : f.name.replace(/\.[^.]+$/, '');
+    el.textContent = S.mode === 'compare' ? t.letter : f.name.replace(/\.[^.]+$/, '');
     t.el.classList.toggle('titled', S.titles !== 'off' || S.mode === 'compare');
     if (S.titles === 'start' && S.mode !== 'compare') t.titleOff = later(3, () => t.el.classList.remove('titled'));
-  }
-  function describe(f) {
-    const mb = f.size / 1048576, rate = f.d ? f.size * 8 / f.d / 1e6 : 0;
-    return [f.name, f.w ? `${f.w}×${f.h}` : '', mb >= 1000 ? (mb / 1024).toFixed(2) + ' GB' : mb.toFixed(1) + ' MB',
-            rate ? rate.toFixed(1) + ' Mbit/s' : ''].filter(Boolean).join('  ·  ');
   }
   function applyLook() {
     stage.style.setProperty('--color', COLORS[S.color] || 'none');
@@ -868,14 +879,14 @@ const Wall = (() => {
       if (t.cur && t !== zoomed) t.cur.video.style.objectFit = fitNow();
       showTitle(t);
     });
-    placeAll();
+    if (S.mode === 'compare') arrangeCompare(); else placeAll();
   }
   function applySpeed() {
     tiles.forEach(t => [t.cur, t.next].forEach(c => { if (c) c.video.playbackRate = c.video.defaultPlaybackRate = S.speed; }));
   }
   function applyClipLength() {
     if (!running || ended) return;
-    if (S.mode === 'collage' || S.mode === 'echo') return rebuild();
+    if (S.mode === 'collage') return rebuild();
     const n = tiles.length;
     tiles.forEach((t, i) => {
       if (!t.cur) return;
@@ -908,7 +919,7 @@ const Wall = (() => {
       }
       if (t.gone || S.mode !== builtMode) return stopDrag();
       if (t.box.free) {
-        t.moved = true;
+        if (!t.pinned) { t.pinned = true; say('tile', t); }       // you put it there: it keeps that place
         t.box = grip ? { ...start, w: Math.max(0.05, start.w + Math.max(dx, dy * start.ar) / W()) }
           : { ...start, x: start.x + dx / W(), y: start.y + dy / H() };
         t.z = 5000; place(t);
@@ -949,7 +960,7 @@ const Wall = (() => {
   function dragCompare(e) {
     if (e.target.closest('.bar')) return;
     const x0 = e.clientX, y0 = e.clientY, from = { ...compareAt }, r = stage.getBoundingClientRect();
-    const wiping = S.view === 'wipe' && tiles.length === 2 && (from.z === 1 || Math.abs((x0 - r.left) / r.width - from.wipe) < 0.03);
+    const wiping = S.view === 'slider' && (from.z === 1 || Math.abs((x0 - r.left) / r.width - from.wipe) < 0.03);
     e.preventDefault();
     const move = ev => {
       if (wiping) zoomCompare({ wipe: Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) });
@@ -958,12 +969,15 @@ const Wall = (() => {
         zoomCompare({ x: lim(from.x - (ev.clientX - x0) / b.width / k), y: lim(from.y - (ev.clientY - y0) / b.height / k) });
       }
     };
-    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
+    const up = ev => {
+      window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up);
+      if (S.view === 'flip' && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 5) flip();
+    };
     if (wiping) move(e);
     window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
   }
   stage.addEventListener('wheel', e => {
-    if (S.mode !== 'compare') return;
+    if (S.mode !== 'compare' || !tiles.length) return;
     e.preventDefault();
     const el = e.target.closest('.tile') || (tiles[0] && tiles[0].el);
     if (!el) return;
@@ -974,22 +988,7 @@ const Wall = (() => {
     const spot = (p, o) => (p + o * (z - 1)) / z, lim = n => Math.max(0, Math.min(1, n));
     zoomCompare({ z: to, x: lim((spot(px, x) * to - px) / (to - 1)), y: lim((spot(py, y) * to - py) / (to - 1)) });
   }, { passive: false });
-  new ResizeObserver(() => placeAll()).observe(stage);
-
-  // ---------- auto-director ----------
-  const between = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
-  function direct() {
-    directed = 0;
-    const modes = ['collage', 'columns', 'grid', 'mosaic', 'spotlight', 'one', 'drift', 'echo', ...(music.src ? ['beat'] : [])].filter(m => m !== S.mode);
-    S.mode = modes[between(0, modes.length - 1)];
-    // a new layout too, not just a new mode
-    S.cols = between(2, 5); S.gRows = between(2, 3); S.gCols = between(2, 4);
-    S.mTiles = between(5, 11); S.small = between(3, 8); S.side = ['left', 'right', 'middle'][between(0, 2)];
-    S.lanes = between(2, 4); S.eRows = S.eCols = between(2, 4); S.delay = between(1, 6) / 10; S.spread = ['across', 'middle'][between(0, 1)];
-    seed = between(1, 1e9);
-    rebuild();
-    say('settings');
-  }
+  new ResizeObserver(() => { if (S.mode === 'compare') arrangeCompare(); else placeAll(); }).observe(stage);
 
   // ---------- files from the app ----------
   function setFiles(list, keep) {
@@ -1008,17 +1007,23 @@ const Wall = (() => {
     say('files');
   }
 
-  // Every tile element with what it shows, bottom to top (for recording).
-  const shownTiles = () => [...stage.children].filter(e => e.classList.contains('tile'))
-    .map((el, i) => ({ el, i, z: +getComputedStyle(el).zIndex || 0 })).sort((a, b) => a.z - b.z || a.i - b.i).map(o => o.el);
+  // Back to a wall nobody has touched.
+  function reset() {
+    stop();
+    Object.assign(S, defaults());
+    hidden.clear(); played.clear(); only.clear(); picked = null; folders = [];
+    files.forEach(f => { f.folder = null; });
+    setMusic(null);
+    say('settings');
+  }
 
   return {
     S, COLORS, on, stage, music, start, stop, reshuffle, rebuild, relayout, togglePause, setVisible, setMode, setFiles, setMusic,
-    setOnly, only, pin, skip, hide, unhide, enlarge, listen, step, seek, zoomCompare, sound, applyLook, applySpeed, applyClipLength, pool, direct, placeAll,
-    fullLength, wallLimit, durOf, usesClipLength, describe, shownTiles, resetElapsed: () => { elapsed = 0; },
+    setOnly, only, pin, skip, hide, unhide, enlarge, listen, step, seek, zoomCompare, flip, nudge, defaults, reset, longest, sound, applyLook, applySpeed, applyClipLength, pool, placeAll,
+    fullLength, wallLimit, durOf, usesClipLength, resetElapsed: () => { elapsed = 0; },
     get files() { return files; }, get folders() { return folders; }, get tiles() { return tiles; },
     get hidden() { return hidden; }, get bad() { return bad; }, get running() { return running; }, get paused() { return paused; },
     get ended() { return ended; }, get elapsed() { return elapsed; }, get zoomed() { return zoomed; }, get compareAt() { return compareAt; },
-    get beats() { return beats; }, get big() { return bigTile; },
+    get picked() { return picked; }, get beats() { return beats; }, get big() { return bigTile; },
   };
 })();
