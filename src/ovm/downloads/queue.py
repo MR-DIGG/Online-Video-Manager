@@ -346,7 +346,7 @@ class Queue:
             i.path = i.percent = i.size = None
         if not i.looking:
             i.state = WAITING
-        i.allowed = i.allowed or not i.checked or unsure
+        i.allowed = i.allowed or not i.checked or unsure or bool(first and first.go)
         i.go, i.checked, i.twin, i.error, i.text, i.refused = True, True, None, None, "", 0
 
     def stop_download(self):
@@ -1195,6 +1195,7 @@ class Queue:
             if state == compare.HAVE:
                 item.state, item.text, item.path = DONE, "Already here", detail
                 item.percent = 100.0
+                self._release(item)
             elif state == compare.NEW:
                 item.text, item.go = "", self._follow
                 if item.go:
