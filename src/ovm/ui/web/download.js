@@ -13,6 +13,12 @@ Screens.download = (() => {
   const landedBtn = btn('', () => Screens.folder.only('landed'), 'q', { hidden: true, title: 'Show the finished downloads in the Folder screen' });
   const failedBtn = btn('Retry failed', guard(() => OVM.call('downloads.retry', { ids: items.filter(i => i.state === 'failed').map(i => i.id) })), 'q');
 
+  const unsureBtn = btn('', guard(async () => {
+    const c = items.filter(i => i.state === 'unsure').length;
+    if (await confirmBox(`Download ${plural(c, 'video')} without checking?`, 'The app could not compare them with your files. Some of them may be videos you already have.', 'Download anyway')) await allow();
+  }), 'q', { hidden: true, title: 'Download the videos that could not be checked' });
+  const allow = async ids => { await OVM.call('downloads.allow', ids ? { ids } : {}); if (!running) await OVM.call('downloads.start'); };
+
   const f = {
     start: h('input', { type: 'text', placeholder: 'start, like 1:30' }), end: h('input', { type: 'text', placeholder: 'end, like 2:45' }),
     subs: h('input', { type: 'text', placeholder: 'like en, es' }),
@@ -168,7 +174,7 @@ Screens.download = (() => {
     const card = h('div.card', {}, h('div.row', {},
       h('div.grow', {}, h('b.amber.cut', {}, r.title || 'Results'), h('div', {}, isSearch ? plural(r.entries.length, 'result') : counts(r)),
         r.incomplete ? h('div.amber', { role: 'status' }, r.incomplete) : null,
-        n(r, 'check') ? h('div.dim', {}, 'The ones to compare are checked against your files before they download. The ones you have are skipped.') : null,
+        n(r, 'check') ? h('div.dim', {}, 'Nothing downloads until these have been compared with your files and with each other. The ones you have are skipped.') : null,
         !choose && h('div.dim', {}, r.entries.some(wanted) ? `${n(r, 'check') ? 'They are' : 'The new ones are'} ${now ? 'downloading' : 'in the queue'}.` : 'Nothing new to download.')),
       get, h('button.x', { title: 'Close', onclick: () => found.replaceChildren() }, '✕')));
     if (r.entries.length) { card.append(h('div', { style: 'height:9px' }), tabs, list); if (choose || n(r, 'probably')) rows(); draw(); }
@@ -178,7 +184,9 @@ Screens.download = (() => {
 
   // ---------------------------------------------------------------- queue
   const els = new Map();
-  const STATE = { waiting: 'Waiting', running: 'Downloading', paused: 'Paused', done: 'Just landed', failed: 'Failed' };
+  const STATE = { waiting: 'Waiting', running: 'Downloading', paused: 'Paused', done: 'Just landed', failed: 'Failed', unsure: "Couldn't check" };
+  // Done without a download: the video was here, or is the same as another one in the queue.
+  const skipped = i => /^(Already|Same)/.test(i.text || '');
   function row(i) {
     const bits = [i.percent != null && (i.state === 'running' || i.state === 'paused') && Math.round(i.percent) + '%', i.state === 'running' && i.speed && size(i.speed) + '/s', i.eta != null && i.state === 'running' && clock(i.eta) + ' left', i.state === 'done' && size(i.size)].filter(Boolean).join(' · ');
     const act = (t, name, cls = 'q s') => btn(t, guard(() => OVM.call('downloads.' + name, { ids: [i.id] })), cls);
@@ -187,15 +195,16 @@ Screens.download = (() => {
     if (i.state === 'running' && i.can_finish) acts.append(act('Finish and keep', 'finish', 's'));
     if (i.state === 'paused') acts.append(act('Resume', 'resume'));
     if (i.state === 'failed') acts.append(...ways(i.error, i.url, async options => { await OVM.call('downloads.retry', { ids: [i.id], options }); await OVM.call('downloads.start'); }));
+    if (i.state === 'unsure') acts.append(btn('Download anyway', guard(() => allow([i.id])), 's'));
     if (i.probably && i.probably.length) acts.append(btn(`Look at ${i.probably.length} probably here`, () => { show({ title: i.title, entries: i.probably }, options(), true, false); $('.pad', root).scrollTop = 0; }, 'q s'));
     if (i.state === 'done' && i.path) acts.append(btn('Play', guard(() => OVM.call('shell.open_path', { path: i.path })), 'q s'), btn('Show file', guard(() => OVM.call('shell.reveal', { path: i.path })), 'q s'));
     acts.append(h('button.x', { title: 'Remove from the queue', onclick: guard(() => OVM.call('downloads.remove', { ids: [i.id] })) }, '✕'));
-    const color = { running: 'amber', done: 'green', failed: 'red' }[i.state] || 'dim';
+    const color = { running: 'amber', done: 'green', failed: 'red', unsure: 'amber' }[i.state] || 'dim';
     const el = h('div.it', { draggable: i.state === 'waiting' }, picture(i.thumb || (i.state === 'done' && i.path && 'thumb/?path=' + encodeURIComponent(i.path))),
       h('div', { style: 'min-width:0' }, h('div.cut', { title: i.url }, i.title || i.url),
         i.state === 'failed' && i.error ? h('div.red.small', {}, i.error.message, i.error.detail && h('details', {}, h('summary', {}, 'Details'), h('pre', {}, i.error.detail))) : (sub => sub && h('div.dim.small.cut', {}, sub))(i.text && i.text !== 'Done' ? i.text : i.group_title),
         i.state === 'running' && h('div.bar' + (i.percent == null ? '.busy' : ''), {}, h('i', i.percent == null ? {} : { style: `width:${i.percent}%` }))),
-      h('div', {}, h('div.' + color, {}, i.state !== 'done' || (i.path && !/^Already/.test(i.text)) ? STATE[i.state] : i.path || /^Already/.test(i.text) ? 'Already here' : 'Done'), h('div.dim.small', {}, bits)), acts);
+      h('div', {}, h('div.' + color, {}, i.state !== 'done' || (i.path && !skipped(i)) ? STATE[i.state] : i.path || skipped(i) ? 'Already here' : 'Done'), h('div.dim.small', {}, bits)), acts);
     el.dataset.id = i.id; el.dataset.state = i.state; el.dataset.thumb = i.thumb || (i.state === 'done' && i.path) || '';
     return el;
   }
@@ -209,9 +218,11 @@ Screens.download = (() => {
   // Why the queue stopped or waits, and how far the comparing is.
   let notice = null, check = null;
   function tell() {
-    const c = check;
+    const c = check, num = x => (x || 0).toLocaleString();
     news.replaceChildren(...[notice && h('div.card.amber', { role: 'status' }, notice),
-      c && h('div.card', {}, h('div', {}, c.text || `Compared ${c.done.toLocaleString()} of ${c.total.toLocaleString()}: ${c.have.toLocaleString()} already here, ${c.new.toLocaleString()} new${c.unknown ? `, ${c.unknown.toLocaleString()} unclear` : ''}`),
+      c && h('div.card', {}, h('b', {}, 'Checking before downloading'),
+        h('div', {}, `Compared ${num(c.done)} of ${num(c.total)}: ` + [`${num(c.have)} already here`, c.same && `${num(c.same)} posted twice`, `${num(c.new)} new`, c.unknown && `${num(c.unknown)} couldn't be checked`].filter(Boolean).join(', ')),
+        c.text && h('div.dim', {}, c.text),
         c.how && h('div.dim.small', {}, c.how), h('div.bar', {}, h('i', { style: `width:${c.total ? 100 * c.done / c.total : 0}%` })))].filter(Boolean));
   }
   function put(i) {
@@ -241,7 +252,8 @@ Screens.download = (() => {
     const speed = items.reduce((a, i) => a + (i.state === 'running' && i.speed || 0), 0);
     run.textContent = `▶ Run batch${c('waiting') ? ` (${c('waiting')})` : ''}`; run.disabled = running || !c('waiting');
     stop.disabled = !running; failedBtn.hidden = !c('failed');
-    const landed = items.filter(i => i.state === 'done' && i.path && !/^Already/.test(i.text)).length; landedBtn.hidden = !landed; landedBtn.textContent = `See ${landed} just landed`;
+    unsureBtn.hidden = !c('unsure'); unsureBtn.textContent = `Download ${c('unsure').toLocaleString()} unchecked`;
+    const landed = items.filter(i => i.state === 'done' && i.path && !skipped(i)).length; landedBtn.hidden = !landed; landedBtn.textContent = `See ${landed} just landed`;
     $('#navQueue').textContent = c('running') + c('waiting') || '';
     note.textContent = [c('running') && `${c('running')} downloading`, speed && size(speed) + '/s', `saving to ${State.workdir}`].filter(Boolean).join(' · '); note.title = State.workdir;
   }
@@ -263,7 +275,7 @@ Screens.download = (() => {
     h('div.row', {}, box, btn('Add to queue', () => go(false)), btn('Download now', () => go(true), 'go')),
     h('div.row.wrap', { style: 'margin-top:9px' }, preset, btn('Exact quality', exact, 'q', { title: 'Choose among the qualities the site has for this video' }), btn('Options', () => { more.hidden = !more.hidden; }, 'q'), h('span.dim.cut.grow', { id: 'dlFolder' }), btn('Change folder', guard(() => chooseFolder()), 'q')),
     more, found, news, h('div.card', {}, h('div.row', { style: 'margin-bottom:9px' }, h('h2.grow', {}, 'Queue'), btn('Clear done', guard(() => OVM.call('downloads.clear_done')), 'q s')), queue)),
-  h('div.foot', {}, run, stop, failedBtn, landedBtn, note));
+  h('div.foot', {}, run, stop, failedBtn, unsureBtn, landedBtn, note));
 
   OVM.on('downloads.item', put); OVM.on('downloads.queue', all); OVM.on('downloads.check', c => { check = c; tell(); }); OVM.on('connected', refresh);
   return {

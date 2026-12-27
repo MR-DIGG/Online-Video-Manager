@@ -95,7 +95,7 @@ that need one fail with code `no_window`.
 
 ```
 Entry  {id, site, url, title, duration, uploader, thumb, live, state: "new"|"have"|"probably"|"check", path}
-Item   {id, url, title, thumb, state: "waiting"|"running"|"paused"|"done"|"failed",
+Item   {id, url, title, thumb, state: "waiting"|"running"|"paused"|"done"|"failed"|"unsure",
         percent, speed, eta, size, text, error: {code,message,detail,action}|null, path,
         group, group_title, can_finish, method}
 Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapters, skip_sponsors,
@@ -109,8 +109,11 @@ Options {folder, preset, format_id, start, end, subtitles: [lang], split_chapter
 - `formats(url)` → job `{formats: [{id,label,height,ext,size}], subtitles: [{lang,name}]}`
 - `add(entries, options)` → Items. `entries` are Entry objects or plain links.
 - `queue()` → `{items, running, notice, check}`: `notice` is a sentence or null (why it stopped or waits),
-  `check` is null or `{done, total, have, new, unknown, how, text?}`; `start()`, `stop()`, `pause(ids)`, `resume(ids)`,
+  `check` is null or `{done, total, have, same, new, unknown, how, text?}`: the whole queue is compared
+  with the folder and with itself before anything downloads. `same`: posted twice in the queue. `unknown`:
+  couldn't be compared, and ends as state `unsure`, which never downloads by itself; `start()`, `stop()`, `pause(ids)`, `resume(ids)`,
   `retry(ids, options?)`, `remove(ids)`, `reorder(ids)`, `clear_done()`,
+  `allow(ids=None)` (download `unsure` items anyway, all of them without ids),
   `finish(ids)` (stop a live recording and keep it)
 - `presets()` → `[{id,label,kind}]`, kind is video or audio
 - `tools()` → `[{id,name,version,why}]`; `update_tools()` → job, result
