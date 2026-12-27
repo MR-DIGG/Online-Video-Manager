@@ -7,7 +7,7 @@ from array import array
 
 import pytest
 from test_downloads_compare import ff, form, saved, web  # noqa: F401
-from test_downloads_site import VIDEOS, app, finish, look, media, names, site  # noqa: F401
+from test_downloads_site import VIDEOS, app, finish, look, media, names, site, start  # noqa: F401
 
 from ovm.downloads import frames, queue
 from ovm.downloads.compare import HAVE, NEW, Comparer
@@ -35,7 +35,7 @@ def test_one_broken_video_doesnt_hold_up_the_rest(app, site, monkeypatch):  # no
     site.errors["aaa1"] = "HTTP Error 500: Internal Server Error"
     app.settings.set("parallel", 1)
     app.call("downloads.add", {"entries": [f"{site.url}/watch/{v}" for v in VIDEOS]})
-    app.call("downloads.start")
+    start(app)
     end = time.time() + 45
     while len(names(app)) < 3 and time.time() < end:
         time.sleep(0.2)
